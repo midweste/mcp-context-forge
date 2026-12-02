@@ -29,6 +29,10 @@
   If you already enabled `ENABLE_SENSITIVE_HEADER_PASSTHROUGH` for A2A, eligible global credentials can now reach those MCP gateways too.
   During a rolling upgrade, older cache entries can continue blocking inheritance until they expire.
 
+### Added
+
+- **`catalog_list_post` plugin hook** - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
