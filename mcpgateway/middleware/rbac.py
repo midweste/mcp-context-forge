@@ -782,72 +782,38 @@ def _is_mutate_permission(permission: str) -> bool:
     return parts[-1] in _MUTATE_PERMISSION_ACTIONS if len(parts) >= 2 else False
 
 
-async def check_permission_inline(
+async def plugin_permission_decision(
     user_context: dict,
     permission: str,
     *,
     resource_type: Optional[str] = None,
     team_id: Optional[str] = None,
-    check_any_team: bool = False,
-    db: Optional[Session] = None,
+    server_id: Optional[str] = None,
     request: Optional[Request] = None,
-    allow_admin_bypass: bool = True,
-) -> bool:
-    """Check a permission without raising, for additive in-handler checks.
+) -> Optional[bool]:
+    """Ask ``HTTP_AUTH_CHECK_PERMISSION`` plugins for a decision on one permission.
 
-    Shares one code path with :func:`require_permission`: plugin ``HTTP_AUTH_CHECK_PERMISSION``
-    hooks are consulted first, then the standard RBAC check. Unlike the decorator this
-    never raises for a denial — it returns ``False`` so callers can degrade a response
-    (e.g. omit a section of a feed) instead of rejecting the request.
-
-    Layer 1 (API token scopes) is enforced here, before plugin hooks and RBAC, so direct
-    callers get the same gate as the ``@require_permission`` decorator.
+    A plugin deny is always final. A plugin grant counts only when
+    ``plugins_can_override_rbac`` is set; otherwise the caller runs the standard RBAC check.
 
     Args:
         user_context: Authenticated user context dict; must contain ``email``.
-        permission: Permission string to check (e.g. ``"security:read"``).
+        permission: Permission string to check (e.g. ``"servers.use"``).
         resource_type: Optional resource type for resource-specific permissions.
         team_id: Optional team scope for the check.
-        check_any_team: If True, grant when the permission holds in any of the user's teams.
-        db: Optional existing session; a fresh session is opened when omitted.
+        server_id: Optional virtual server the request targets, passed to plugins in the global context.
         request: Optional request, used only to derive plugin content-type context.
-        allow_admin_bypass: If True, platform admins bypass the RBAC check.
 
     Returns:
-        bool: True when the permission is granted, False otherwise.
+        Optional[bool]: ``False`` when a plugin denies, ``True`` when a plugin grant applies, ``None`` when no plugin decides.
 
     Examples:
         >>> import asyncio
-        >>> class DummyPS:
-        ...     def __init__(self, db):
-        ...         pass
-        ...     async def check_permission(self, **kwargs):
-        ...         return True
         >>> from unittest.mock import AsyncMock, patch
         >>> with patch('mcpgateway.plugins.get_plugin_manager', AsyncMock(return_value=None)):
-        ...     with patch('mcpgateway.middleware.rbac.PermissionService', DummyPS):
-        ...         asyncio.run(check_permission_inline({"email": "u"}, "tools.read", db=object()))
+        ...     asyncio.run(plugin_permission_decision({"email": "u"}, "servers.use")) is None
         True
-
-        Malformed context is denied rather than raising:
-        >>> asyncio.run(check_permission_inline({}, "tools.read"))
-        False
     """
-    if not user_context or not isinstance(user_context, dict) or "email" not in user_context:
-        return False
-    identity = get_user_id(user_context)
-
-    # SECURITY: Check API token scopes BEFORE plugin hooks and RBAC (Layer 1).
-    # A scoped API token must carry the required permission; this is independent of
-    # the RBAC role checks below (Layer 2). Session tokens and tokens whose scopes
-    # are empty ("inherit from RBAC") pass through — see token_scope_grants().
-    token_scopes = user_context.get("token_scopes")
-    if not token_scope_grants(token_scopes, permission):
-        # Log detailed info server-side but return generic error message to avoid permission disclosure
-        logger.warning(f"API token scope check failed: user={user_context['email']}, permission={permission}, token_scopes={token_scopes}")
-        return False
-
-    # First, check if any plugins want to handle permission checking
     # Third-Party
     from cpex.framework import HttpAuthCheckPermissionPayload, HttpHookType  # pylint: disable=import-outside-toplevel
 
@@ -865,12 +831,14 @@ async def check_permission_inline(
         # Otherwise create a new one (fallback for cases where middleware didn't run)
         if plugin_global_context:
             global_context = plugin_global_context
+            if server_id and not global_context.server_id:
+                global_context = global_context.model_copy(update={"server_id": server_id})
         else:
             request_id = user_context.get("request_id") or uuid.uuid4().hex
             content_type = request.headers.get("content-type") if request and hasattr(request, "headers") else None
             global_context = GlobalContext(
                 request_id=request_id,
-                server_id=None,
+                server_id=server_id,
                 tenant_id=None,
                 content_type=content_type,
             )
@@ -879,7 +847,7 @@ async def check_permission_inline(
         result, _ = await plugin_manager.invoke_hook(
             HttpHookType.HTTP_AUTH_CHECK_PERMISSION,
             payload=HttpAuthCheckPermissionPayload(
-                user_email=identity,
+                user_email=get_user_id(user_context),
                 permission=permission,
                 resource_type=resource_type,
                 team_id=team_id,
@@ -944,6 +912,80 @@ async def check_permission_inline(
                 )
                 return False
 
+    return None
+
+
+async def check_permission_inline(
+    user_context: dict,
+    permission: str,
+    *,
+    resource_type: Optional[str] = None,
+    team_id: Optional[str] = None,
+    check_any_team: bool = False,
+    db: Optional[Session] = None,
+    request: Optional[Request] = None,
+    allow_admin_bypass: bool = True,
+    server_id: Optional[str] = None,
+) -> bool:
+    """Check a permission without raising, for additive in-handler checks.
+
+    Shares one code path with :func:`require_permission`: plugin ``HTTP_AUTH_CHECK_PERMISSION``
+    hooks are consulted first, then the standard RBAC check. Unlike the decorator this
+    never raises for a denial — it returns ``False`` so callers can degrade a response
+    (e.g. omit a section of a feed) instead of rejecting the request.
+
+    Layer 1 (API token scopes) is enforced here, before plugin hooks and RBAC, so direct
+    callers get the same gate as the ``@require_permission`` decorator.
+
+    Args:
+        user_context: Authenticated user context dict; must contain ``email``.
+        permission: Permission string to check (e.g. ``"security:read"``).
+        resource_type: Optional resource type for resource-specific permissions.
+        team_id: Optional team scope for the check.
+        check_any_team: If True, grant when the permission holds in any of the user's teams.
+        db: Optional existing session; a fresh session is opened when omitted.
+        request: Optional request, used only to derive plugin content-type context.
+        allow_admin_bypass: If True, platform admins bypass the RBAC check.
+        server_id: Optional virtual server the request targets, passed to plugins in the global context.
+
+    Returns:
+        bool: True when the permission is granted, False otherwise.
+
+    Examples:
+        >>> import asyncio
+        >>> class DummyPS:
+        ...     def __init__(self, db):
+        ...         pass
+        ...     async def check_permission(self, **kwargs):
+        ...         return True
+        >>> from unittest.mock import AsyncMock, patch
+        >>> with patch('mcpgateway.plugins.get_plugin_manager', AsyncMock(return_value=None)):
+        ...     with patch('mcpgateway.middleware.rbac.PermissionService', DummyPS):
+        ...         asyncio.run(check_permission_inline({"email": "u"}, "tools.read", db=object()))
+        True
+
+        Malformed context is denied rather than raising:
+        >>> asyncio.run(check_permission_inline({}, "tools.read"))
+        False
+    """
+    if not user_context or not isinstance(user_context, dict) or "email" not in user_context:
+        return False
+    identity = get_user_id(user_context)
+
+    # SECURITY: Check API token scopes BEFORE plugin hooks and RBAC (Layer 1).
+    # A scoped API token must carry the required permission; this is independent of
+    # the RBAC role checks below (Layer 2). Session tokens and tokens whose scopes
+    # are empty ("inherit from RBAC") pass through — see token_scope_grants().
+    token_scopes = user_context.get("token_scopes")
+    if not token_scope_grants(token_scopes, permission):
+        # Log detailed info server-side but return generic error message to avoid permission disclosure
+        logger.warning(f"API token scope check failed: user={user_context['email']}, permission={permission}, token_scopes={token_scopes}")
+        return False
+
+    plugin_decision = await plugin_permission_decision(user_context, permission, resource_type=resource_type, team_id=team_id, server_id=server_id, request=request)
+    if plugin_decision is not None:
+        return plugin_decision
+
     # No plugin handled it, fall through to standard RBAC check
     if db:
         permission_service = PermissionService(db)
@@ -975,6 +1017,25 @@ async def check_permission_inline(
             )
 
     return granted
+
+
+def _route_server_id(route_kwargs: dict[str, Any]) -> Optional[str]:
+    """Return the ``server_id`` path parameter of a route, if it has one.
+
+    Args:
+        route_kwargs: Keyword arguments of the decorated route handler.
+
+    Returns:
+        Optional[str]: The virtual server id, or ``None``.
+
+    Examples:
+        >>> _route_server_id({"server_id": "srv-1"})
+        'srv-1'
+        >>> _route_server_id({"server_id": {"not": "an id"}}) is None
+        True
+    """
+    server_id = route_kwargs.get("server_id")
+    return server_id if isinstance(server_id, str) else None
 
 
 def require_permission(permission: str, resource_type: Optional[str] = None, allow_admin_bypass: bool = True, global_only: bool = False):
@@ -1059,6 +1120,7 @@ def require_permission(permission: str, resource_type: Optional[str] = None, all
                 db=kwargs.get("db") or user_context.get("db"),
                 request=kwargs.get("request"),
                 allow_admin_bypass=allow_admin_bypass,
+                server_id=_route_server_id(kwargs),
             )
 
             if not granted:
