@@ -3345,3 +3345,109 @@ class TestAuthorizedTeams:
             result = await rbac.get_authorized_teams({"email": "user@example.com"}, "tools.manage_plugins", allowed, db=MagicMock(), candidate_teams=candidates)
         assert result == expected
         assert [call.kwargs["team_id"] for call in check.await_args_list] == checked
+
+
+# ============================================================================
+# _permission_plugin_decision: virtual server id for HTTP_AUTH_CHECK_PERMISSION
+# ============================================================================
+
+
+def _permission_plugin_manager(granted=None):
+    """Return a mock plugin manager and the list of (payload, global_context) it receives."""
+    # First-Party
+    from cpex.framework import PluginResult
+    from cpex.framework.hooks.http import HttpAuthCheckPermissionResultPayload
+
+    calls = []
+
+    async def invoke_hook(hook_type, payload, global_context, local_contexts=None, extensions=None):
+        calls.append((payload, global_context))
+        modified = None if granted is None else HttpAuthCheckPermissionResultPayload(granted=granted, reason="test")
+        return (PluginResult(modified_payload=modified), None)
+
+    manager = MagicMock()
+    manager.has_hooks_for = MagicMock(return_value=True)
+    manager.invoke_hook = AsyncMock(side_effect=invoke_hook)
+    return manager, calls
+
+
+@pytest.mark.asyncio
+async def test_plugin_permission_decision_passes_server_id_in_new_global_context(monkeypatch):
+    manager, calls = _permission_plugin_manager()
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    decision = await rbac._permission_plugin_decision({"email": "u@example.com"}, "servers.use", server_id="srv-1")
+
+    assert decision is None
+    assert calls[0][1].server_id == "srv-1"
+    assert calls[0][0].permission == "servers.use"
+
+
+@pytest.mark.asyncio
+async def test_plugin_permission_decision_sets_server_id_on_copy_of_middleware_context(monkeypatch):
+    # First-Party
+    from cpex.framework import GlobalContext
+
+    manager, calls = _permission_plugin_manager()
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+    shared = GlobalContext(request_id="r1", server_id=None)
+
+    await rbac._permission_plugin_decision({"email": "u@example.com", "plugin_global_context": shared}, "servers.use", server_id="srv-1")
+
+    assert calls[0][1].server_id == "srv-1"
+    assert calls[0][1].request_id == "r1"
+    assert shared.server_id is None
+
+
+@pytest.mark.asyncio
+async def test_plugin_permission_decision_deny_is_final(monkeypatch):
+    manager, _ = _permission_plugin_manager(granted=False)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    assert await rbac._permission_plugin_decision({"email": "u@example.com"}, "servers.use", server_id="srv-1") is False
+
+
+@pytest.mark.asyncio
+async def test_plugin_permission_decision_grant_ignored_without_override(monkeypatch):
+    manager, _ = _permission_plugin_manager(granted=True)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+    monkeypatch.setattr(settings, "plugins_can_override_rbac", False)
+
+    assert await rbac._permission_plugin_decision({"email": "u@example.com"}, "servers.use") is None
+
+
+@pytest.mark.asyncio
+async def test_plugin_permission_decision_without_plugins_is_none(monkeypatch):
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=None))
+
+    assert await rbac._permission_plugin_decision({"email": "u@example.com"}, "servers.use", server_id="srv-1") is None
+
+
+@pytest.mark.asyncio
+async def test_check_permission_inline_plugin_deny_skips_rbac(monkeypatch):
+    manager, calls = _permission_plugin_manager(granted=False)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+    permission_service = AsyncMock()
+    monkeypatch.setattr(rbac, "PermissionService", lambda db: permission_service)
+
+    granted = await rbac.check_permission_inline({"email": "u@example.com"}, "servers.use", db=object(), server_id="srv-1")
+
+    assert granted is False
+    assert calls[0][1].server_id == "srv-1"
+    permission_service.check_permission.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_require_permission_passes_route_server_id_to_plugins(monkeypatch):
+    manager, calls = _permission_plugin_manager(granted=False)
+    monkeypatch.setattr("mcpgateway.plugins.get_plugin_manager", AsyncMock(return_value=manager))
+
+    async def sse_endpoint(server_id, user=None, db=None):
+        return "ok"
+
+    decorated = rbac.require_permission("servers.use")(sse_endpoint)
+    with pytest.raises(HTTPException) as exc:
+        await decorated(server_id="srv-9", user={"email": "u@example.com"}, db=MagicMock())
+
+    assert exc.value.status_code == status.HTTP_403_FORBIDDEN
+    assert calls[0][1].server_id == "srv-9"
