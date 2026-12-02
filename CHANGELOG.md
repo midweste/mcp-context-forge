@@ -126,6 +126,10 @@ Release 1.1.4 adds **A2A task scoping to creators, per-state task counts, and ty
 | - | Update the UBI 10 base images in the `Containerfile` and the project version to 1.1.4. |
 | - | Refresh the dependencies in `uv.lock`, for example `cryptography` 51.0.1, `starlette-compress` 3.0.1 and `a2a-sdk` 1.4.0. |
 
+### Added
+
+- **`catalog_list_post` plugin hook** ([#7916](https://github.com/IBM/mcp-context-forge/issues/7916)) - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
