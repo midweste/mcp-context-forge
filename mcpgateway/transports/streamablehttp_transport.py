@@ -80,7 +80,7 @@ from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
 from mcpgateway.db import server_prompt_association, server_resource_association, server_tool_association, SessionLocal
 from mcpgateway.db import Tool as DbTool
-from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG
+from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG, plugin_permission_decision
 from mcpgateway.observability import create_span, inject_trace_context_headers, set_span_attribute
 from mcpgateway.services.completion_service import completion_error_code, CompletionError, CompletionService
 from mcpgateway.services.logging_service import LoggingService
@@ -1277,20 +1277,42 @@ async def _check_server_oauth_enforcement(server_id: str, user_context: Optional
         ) from exc
 
 
+async def _connect_plugin_decision(user_context: dict[str, Any], permission: str, server_id: Optional[str]) -> Optional[bool]:
+    """Ask permission plugins about an MCP connect; a plugin exception refuses the request.
+
+    Args:
+        user_context: Authenticated user context from Streamable HTTP middleware.
+        permission: Permission name, ``servers.use`` for connect.
+        server_id: Virtual server of the request, or ``None`` for ``/mcp``.
+
+    Returns:
+        Optional[bool]: The plugin decision, ``False`` when a plugin raised, ``None`` when no plugin decided.
+    """
+    try:
+        return await plugin_permission_decision(user_context, permission, server_id=server_id)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Streamable HTTP permission plugin failed for %s / %s: %s", user_context.get("email"), permission, exc)
+        return False
+
+
 async def _check_streamable_permission(
     *,
     user_context: dict[str, Any],
     permission: str,
     allow_admin_bypass: bool = True,
     check_any_team: bool = False,
+    server_id: Optional[str] = None,
 ) -> bool:
     """Evaluate RBAC permission for a Streamable HTTP request context.
+
+    With ``server_id`` (connect to a virtual server), ``HTTP_AUTH_CHECK_PERMISSION`` plugins decide first.
 
     Args:
         user_context: Authenticated user context from Streamable HTTP middleware.
         permission: Permission name to evaluate (for example ``tools.execute``).
         allow_admin_bypass: Whether unrestricted admin tokens can bypass team checks.
         check_any_team: Whether any matching team grants permission.
+        server_id: Virtual server of a connect request; ``None`` skips the plugin step.
 
     Returns:
         bool: ``True`` when the caller is authorized for ``permission``.
@@ -1298,6 +1320,11 @@ async def _check_streamable_permission(
     user_email = user_context.get("email")
     if not user_email:
         return False
+
+    if server_id is not None:
+        plugin_decision = await _connect_plugin_decision(user_context, permission, server_id)
+        if plugin_decision is not None:
+            return plugin_decision
 
     try:
         async with get_db() as db:
@@ -5577,8 +5604,18 @@ class SessionManagerWrapper:
                 user_context=user_context,
                 permission="servers.use",
                 check_any_team=_check_any_team_for_server_scoped_rbac(user_context, _server_id),
+                server_id=_server_id,
             )
             if not has_server_access:
+                response = ORJSONResponse(
+                    {"detail": _ACCESS_DENIED_MSG},
+                    status_code=HTTP_403_FORBIDDEN,
+                )
+                await response(scope, receive, send)
+                return
+        elif not match and _should_enforce_streamable_rbac(user_context):
+            # The unscoped endpoint has no RBAC check of its own; only a plugin deny refuses it.
+            if await _connect_plugin_decision(user_context, "servers.use", None) is False:
                 response = ORJSONResponse(
                     {"detail": _ACCESS_DENIED_MSG},
                     status_code=HTTP_403_FORBIDDEN,
