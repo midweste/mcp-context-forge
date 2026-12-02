@@ -22233,3 +22233,121 @@ async def test_listen_over_modern_wire_ignores_same_uri_from_another_gateway(mon
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event.uri == "file:///a"
+
+
+async def _run_wrapper_request(monkeypatch, path, user_context):
+    """Run one POST tools/list through SessionManagerWrapper; return (messages, handle_request mock)."""
+    # Third-Party
+    import orjson
+
+    # First-Party
+    from mcpgateway.transports.streamablehttp_transport import SessionManagerWrapper, user_context_var
+
+    class DummySessionManager:
+        @asynccontextmanager
+        async def run(self):
+            yield self
+
+    dummy_manager = DummySessionManager()
+    dummy_manager.handle_request = AsyncMock()
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.StreamableHTTPSessionManager", lambda **kwargs: dummy_manager)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.settings.mcpgateway_session_affinity_enabled", False)
+
+    wrapper = SessionManagerWrapper()
+    await wrapper.initialize()
+    token = user_context_var.set(user_context)
+    try:
+        scope = _make_scope(path, method="POST", headers=[(b"mcp-session-id", b"sess-1")])
+        receive = _make_receive(orjson.dumps({"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": "1"}))
+        send, messages = _make_send_collector()
+        await wrapper.handle_streamable_http(scope, receive, send)
+        return messages, dummy_manager.handle_request
+    finally:
+        user_context_var.reset(token)
+        await wrapper.shutdown()
+
+
+_AUTHENTICATED_USER = {"email": "dev@example.com", "teams": ["team-1"], "is_admin": False, "is_authenticated": True}
+
+
+@pytest.mark.asyncio
+async def test_server_scoped_permission_check_receives_virtual_server_id(monkeypatch):
+    permission_check = AsyncMock(return_value=False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport._check_streamable_permission", permission_check)
+
+    messages, _ = await _run_wrapper_request(monkeypatch, "/servers/abc-123-def/mcp", dict(_AUTHENTICATED_USER))
+
+    assert messages[0]["status"] == tr.HTTP_403_FORBIDDEN
+    assert permission_check.await_args.kwargs["server_id"] == "abc-123-def"
+    assert permission_check.await_args.kwargs["permission"] == "servers.use"
+
+
+@pytest.mark.asyncio
+async def test_unscoped_mcp_refused_when_plugin_denies(monkeypatch):
+    decision = AsyncMock(return_value=False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", decision)
+
+    messages, handle_request = await _run_wrapper_request(monkeypatch, "/mcp", dict(_AUTHENTICATED_USER))
+
+    assert messages and messages[0]["status"] == tr.HTTP_403_FORBIDDEN
+    handle_request.assert_not_awaited()
+    assert decision.await_args.args[1] == "servers.use"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugin_decision", [None, True])
+async def test_unscoped_mcp_unchanged_without_plugin_deny(monkeypatch, plugin_decision):
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", AsyncMock(return_value=plugin_decision))
+
+    messages, _ = await _run_wrapper_request(monkeypatch, "/mcp", dict(_AUTHENTICATED_USER))
+
+    assert not any(m.get("status") == tr.HTTP_403_FORBIDDEN for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_unscoped_mcp_skips_plugin_for_unauthenticated_context(monkeypatch):
+    decision = AsyncMock(return_value=False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", decision)
+
+    await _run_wrapper_request(monkeypatch, "/mcp", {"email": None, "teams": [], "is_admin": False})
+
+    decision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugin_decision", [False, True])
+async def test_check_streamable_permission_plugin_decision_skips_rbac(monkeypatch, plugin_decision):
+    decision = AsyncMock(return_value=plugin_decision)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", decision)
+    permission_service = MagicMock()
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.PermissionService", permission_service)
+
+    granted = await tr._check_streamable_permission(user_context=dict(_AUTHENTICATED_USER), permission="servers.use", server_id="srv-1")
+
+    assert granted is plugin_decision
+    assert decision.await_args.kwargs["server_id"] == "srv-1"
+    permission_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_streamable_permission_without_server_id_skips_plugins(monkeypatch):
+    decision = AsyncMock(return_value=False)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", decision)
+    permission_service = MagicMock()
+    permission_service.return_value.check_permission = AsyncMock(return_value=True)
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.PermissionService", permission_service)
+
+    granted = await tr._check_streamable_permission(user_context=dict(_AUTHENTICATED_USER), permission="tools.execute")
+
+    assert granted is True
+    decision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_plugin_exception_refuses(monkeypatch):
+    monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.plugin_permission_decision", AsyncMock(side_effect=RuntimeError("plugin down")))
+
+    assert await tr._check_streamable_permission(user_context=dict(_AUTHENTICATED_USER), permission="servers.use", server_id="srv-1") is False
+    messages, handle_request = await _run_wrapper_request(monkeypatch, "/mcp", dict(_AUTHENTICATED_USER))
+    assert messages and messages[0]["status"] == tr.HTTP_403_FORBIDDEN
+    handle_request.assert_not_awaited()
