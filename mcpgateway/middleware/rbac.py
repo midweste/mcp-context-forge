@@ -773,6 +773,7 @@ async def _permission_plugin_decision(
     *,
     resource_type: Optional[str] = None,
     team_id: Optional[str] = None,
+    server_id: Optional[str] = None,
     request: Optional[Request] = None,
 ) -> Optional[bool]:
     """Return the applicable plugin decision for an eligible permission.
@@ -782,6 +783,7 @@ async def _permission_plugin_decision(
         permission: Permission under evaluation.
         resource_type: Resource type for the plugin, if present.
         team_id: Team under evaluation, if present.
+        server_id: Virtual server the request targets, passed to plugins in the global context.
         request: Request that provides the content type, if present.
 
     Returns:
@@ -804,12 +806,14 @@ async def _permission_plugin_decision(
         # Otherwise create a new one (fallback for cases where middleware didn't run)
         if plugin_global_context:
             global_context = plugin_global_context
+            if server_id and not global_context.server_id:
+                global_context = global_context.model_copy(update={"server_id": server_id})
         else:
             request_id = user_context.get("request_id") or uuid.uuid4().hex
             content_type = request.headers.get("content-type") if request and hasattr(request, "headers") else None
             global_context = GlobalContext(
                 request_id=request_id,
-                server_id=None,
+                server_id=server_id,
                 tenant_id=None,
                 content_type=content_type,
             )
@@ -896,6 +900,7 @@ async def check_permission_inline(
     db: Optional[Session] = None,
     request: Optional[Request] = None,
     allow_admin_bypass: bool = True,
+    server_id: Optional[str] = None,
 ) -> bool:
     """Check a permission without raising, for additive in-handler checks.
 
@@ -916,6 +921,7 @@ async def check_permission_inline(
         db: Optional existing session; a fresh session is opened when omitted.
         request: Optional request, used only to derive plugin content-type context.
         allow_admin_bypass: If True, platform admins bypass the RBAC check.
+        server_id: Virtual server the request targets, passed to plugins in the global context.
 
     Returns:
         bool: True when the permission is granted, False otherwise.
@@ -954,7 +960,7 @@ async def check_permission_inline(
         logger.warning(f"API token scope check failed: user={user_context['email']}, permission={permission}, token_scopes={token_scopes}")
         return False
 
-    plugin_decision = await _permission_plugin_decision(user_context, permission, resource_type=resource_type, team_id=team_id, request=request)
+    plugin_decision = await _permission_plugin_decision(user_context, permission, resource_type=resource_type, team_id=team_id, server_id=server_id, request=request)
     if plugin_decision is not None:
         return plugin_decision
 
@@ -1048,6 +1054,25 @@ async def check_admin_a2a_binding_permission(user_context: dict[str, Any], team_
     return await PermissionService(db).check_a2a_binding_permission(get_user_id(user_context), team_id, teams, ip_address=user_context.get("ip_address"), user_agent=user_context.get("user_agent"))
 
 
+def _route_server_id(route_kwargs: dict[str, Any]) -> Optional[str]:
+    """Return the ``server_id`` path parameter of a route, if it has one.
+
+    Args:
+        route_kwargs: Keyword arguments of the decorated route handler.
+
+    Returns:
+        Optional[str]: The virtual server id, or ``None``.
+
+    Examples:
+        >>> _route_server_id({"server_id": "srv-1"})
+        'srv-1'
+        >>> _route_server_id({"server_id": {"not": "an id"}}) is None
+        True
+    """
+    server_id = route_kwargs.get("server_id")
+    return server_id if isinstance(server_id, str) else None
+
+
 def require_permission(permission: str, resource_type: Optional[str] = None, allow_admin_bypass: bool = True, global_only: bool = False):
     """Decorator to require specific permission for accessing an endpoint.
 
@@ -1130,6 +1155,7 @@ def require_permission(permission: str, resource_type: Optional[str] = None, all
                 db=kwargs.get("db") or user_context.get("db"),
                 request=kwargs.get("request"),
                 allow_admin_bypass=allow_admin_bypass,
+                server_id=_route_server_id(kwargs),
             )
 
             if not granted:
