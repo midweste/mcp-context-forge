@@ -33,6 +33,10 @@
 
 - **`catalog_list_post` plugin hook** - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
 
+### Changed
+
+- **Breaking: REST tools send mapped arguments to their mapped location** ([#7781](https://github.com/IBM/mcp-context-forge/issues/7781)) - Behavior change for `POST`, `PUT`, `PATCH` and `DELETE` tools with `query_mapping` or `header_mapping`. Before, the gateway put the mapped query values and the tool URL query string into the request body, and dropped every unmapped argument. Now mapped query values and the URL query string go to the query string, mapped header values go only to headers, and the other arguments form the body. JSON, form-urlencoded and multipart bodies follow the same rule. A `GET` argument mapped to a header is no longer also sent on the query string. Tools without mappings do not change, so signed URLs still work. This is deliberate: the old behavior dropped the request body, and the docs describe `query_mapping` as a mapping for query parameters. Tools that used `query_mapping` to rename body fields must move those fields out of `query_mapping`.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
