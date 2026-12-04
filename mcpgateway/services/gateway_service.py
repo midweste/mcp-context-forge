@@ -155,6 +155,7 @@ from mcpgateway.services.mcp_apps import merge_mcp_protocol_meta, optional_exten
 from mcpgateway.services.metrics import gateway_health_check_batch_duration_seconds, gateway_health_check_duration_seconds, gateway_health_checks_total
 from mcpgateway.services.oauth_manager import OAuthManager
 from mcpgateway.services.security_logger import get_security_logger, SecuritySeverity
+from mcpgateway.services.server_instructions import cap_upstream_instructions
 from mcpgateway.services.server_service import server_service
 from mcpgateway.services.session_affinity import register_gateway_capabilities_for_notifications
 from mcpgateway.services.structured_logger import get_structured_logger
@@ -9007,11 +9008,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             async with mcp_proxy_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory, transport="sse", pinned_target=pinned_target) as client:
                 # Read negotiated capabilities from the auto-initialized session
                 capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
-                raw_instructions = client.instructions or None
-                if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
-                    logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
-                    raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
-                instructions = raw_instructions
+                instructions = cap_upstream_instructions(client.instructions, sanitize_url_for_logging(server_url))
                 logger.debug("Server capabilities: %s", capabilities)
 
                 tools = await get_list_paginated(client, MCPListMethod.TOOLS)
@@ -9196,11 +9193,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         ) as client:
             # Read negotiated capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
-            raw_instructions = client.instructions or None
-            if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
-                logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
-                raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
-            instructions = raw_instructions
+            instructions = cap_upstream_instructions(client.instructions, sanitize_url_for_logging(server_url))
             logger.debug("Server capabilities: %s", capabilities)
 
             tools = await get_list_paginated(client, MCPListMethod.TOOLS)
@@ -9373,11 +9366,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         ) as client:
             # Client auto-initializes; get capabilities from the auto-initialized session
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
-            raw_instructions = client.instructions or None
-            if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
-                logger.debug("Upstream instructions exceed limit; truncating at ingest (url=%s)", sanitize_url_for_logging(server_url))
-                raw_instructions = raw_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
-            instructions = raw_instructions
+            instructions = cap_upstream_instructions(client.instructions, sanitize_url_for_logging(server_url))
             logger.debug("Server capabilities: %s", capabilities)
 
             tools = await get_list_paginated(client, MCPListMethod.TOOLS)

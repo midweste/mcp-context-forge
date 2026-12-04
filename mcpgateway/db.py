@@ -4760,7 +4760,7 @@ class Gateway(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     transport: Mapped[str] = mapped_column(String(20), default="SSE")
     capabilities: Mapped[Dict[str, Any]] = mapped_column(JSON)
-    upstream_instructions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    upstream_instructions: Mapped[Optional[str]] = mapped_column(Text, nullable=True, deferred=True)
     tool_validation_policy: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True, comment="CEL expression that decides whether a tool from this gateway may be registered. NULL inherits the global policy."
     )

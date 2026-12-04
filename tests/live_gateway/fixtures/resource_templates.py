@@ -12,7 +12,7 @@ from __future__ import annotations
 # Standard
 import argparse
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 import json
 import os
@@ -119,6 +119,47 @@ def _application(peer: TemplatePeer, variant: str) -> MCPServer:
 
 
 @contextmanager
+def serve_mcp_upstream(app: MCPServer, host: str, label: str) -> Iterator[int]:
+    """Serve one in-process MCP server over streamable HTTP and stop only its own listener.
+
+    Args:
+        app: The MCP server to serve.
+        host: Host name at which the gateway reaches the server. A host other than ``127.0.0.1`` or ``localhost`` binds all interfaces.
+        label: Name of the server for error messages.
+
+    Yields:
+        The port of the listener.
+    """
+    bind_host = "127.0.0.1" if host in {"127.0.0.1", "localhost"} else "0.0.0.0"
+    if bind_host == "0.0.0.0":
+        warnings.warn(
+            f"The unauthenticated MCP upstream fixture is binding all interfaces for gateway host {host!r}. Run it only in an isolated test environment.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    listener = socket.socket()
+    server = None
+    thread = None
+    try:
+        listener.bind((bind_host, 0))
+        server = uvicorn.Server(uvicorn.Config(app.streamable_http_app(host=bind_host, stateless_http=True, json_response=True), log_level="error"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.started, f"MCP upstream {label} failed to start"
+        yield listener.getsockname()[1]
+    finally:
+        if server is not None and thread is not None:
+            server.should_exit = True
+            thread.join(timeout=10)
+        listener.close()
+        if thread is not None:
+            assert not thread.is_alive(), f"MCP upstream {label} failed to stop"
+
+
+@contextmanager
 def template_upstreams(variant: str = "standard") -> Iterator[list[TemplatePeer]]:
     """Start two HTTP peers and stop only the listeners owned by this fixture.
 
@@ -129,41 +170,16 @@ def template_upstreams(variant: str = "standard") -> Iterator[list[TemplatePeer]
         Two peers with distinct URI patterns and the same original template name.
     """
     host = os.getenv("MCP_TEMPLATE_UPSTREAM_HOST", "127.0.0.1")
-    bind_host = "127.0.0.1" if host in {"127.0.0.1", "localhost"} else "0.0.0.0"
-    if bind_host == "0.0.0.0":
-        warnings.warn(
-            f"The unauthenticated resource-template fixture is binding all interfaces for gateway host {host!r}. Run it only in an isolated test environment.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
     run_id = uuid.uuid4().hex[:12]
     peers = []
-    running = []
-    try:
+    with ExitStack() as stack:
         for index in range(2):
             peer = TemplatePeer(label=f"templates{run_id}{index}", root=f"test://templates/{run_id}/{index}")
-            app = _application(peer, variant)
-            listener = socket.socket()
-            listener.bind((bind_host, 0))
-            port = listener.getsockname()[1]
-            server = uvicorn.Server(uvicorn.Config(app.streamable_http_app(host=bind_host, stateless_http=True, json_response=True), log_level="error"))
-            thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-            running.append((server, thread, listener))
-            thread.start()
-            deadline = time.monotonic() + 10
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert server.started, f"Template upstream {peer.label} failed to start"
+            port = stack.enter_context(serve_mcp_upstream(_application(peer, variant), host, peer.label))
             peer.url = f"http://{host}:{port}/mcp/"
             peer.local_url = f"http://127.0.0.1:{port}/mcp/"
             peers.append(peer)
         yield peers
-    finally:
-        for server, thread, listener in running:
-            server.should_exit = True
-            thread.join(timeout=10)
-            listener.close()
-            assert not thread.is_alive(), "Template upstream failed to stop"
 
 
 def main() -> None:
