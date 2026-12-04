@@ -73,6 +73,7 @@ from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batche
 from mcpgateway.services.oauth_manager import OAuthManager
 from mcpgateway.services.observability_service import current_trace_id, ObservabilityService
 from mcpgateway.services.prompt_service import _sanitize_error_data, _upstream_root_cause
+from mcpgateway.services.server_instructions import find_upstream_instructions, INSTRUCTIONS_MIME_TYPE, is_instructions_uri, SELF_INSTRUCTIONS_URI, server_visible, visible_upstream_instructions
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.token_exchange_actor import invalidate_actor_token, resolve_actor_token
 from mcpgateway.services.upstream_session_registry import downstream_session_id_from_request_context as _downstream_session_id_from_request
@@ -2541,6 +2542,42 @@ class ResourceService(BaseService):
                             except Exception as e:
                                 logger.warning("Failed to end observability span for invoking resource: %s", e)
 
+    @staticmethod
+    async def _read_instructions_resource(db: Session, uri: str, server_id: str, user: Any, token_teams: Optional[List[str]]) -> ResourceContent:
+        """Read an ``instructions://`` resource of a virtual server.
+
+        ``instructions://`` returns the instructions text of the virtual server.
+        ``instructions://<slug>`` returns the text of one upstream gateway of the server, verbatim.
+        A caller that cannot see the virtual server gets no resource.
+
+        Args:
+            db: Database session.
+            uri: The requested URI.
+            server_id: Virtual server of the request.
+            user: Authenticated caller, as an email or a user dict.
+            token_teams: ``None`` is admin bypass, ``[]`` is public-only, a list is team-scoped.
+
+        Returns:
+            ResourceContent: The text.
+
+        Raises:
+            ResourceNotFoundError: When the server offers no such resource to the caller.
+        """
+        # First-Party
+        from mcpgateway.auth_context import get_user_email  # pylint: disable=import-outside-toplevel
+        from mcpgateway.services.server_service import ServerService  # pylint: disable=import-outside-toplevel
+
+        user_email = get_user_email(user) if isinstance(user, dict) else user
+        if not server_visible(db, server_id, user_email, token_teams):
+            raise ResourceNotFoundError(f"Resource not found: {uri}")
+        if uri == SELF_INSTRUCTIONS_URI:
+            text = ServerService.resolve_instructions_in_session(db, server_id, user_email, token_teams)
+            return ResourceContent(type="resource", id=uri, uri=uri, mime_type=INSTRUCTIONS_MIME_TYPE, text=text or "")
+        entry = find_upstream_instructions(visible_upstream_instructions(db, server_id, user_email, token_teams), uri)
+        if entry is None:
+            raise ResourceNotFoundError(f"Resource not found: {uri}")
+        return ResourceContent(type="resource", id=entry.uri, uri=uri, mime_type=INSTRUCTIONS_MIME_TYPE, text=entry.text)
+
     async def read_resource(
         self,
         db: Session,
@@ -2780,11 +2817,15 @@ class ResourceService(BaseService):
                 # Original resource fetching logic
                 logger.info("Fetching resource: %s (URI: %s)", resource_id, uri)
 
+                if resource_db is None and server_id and settings.instructions_pointers != "none" and is_instructions_uri(uri):
+                    content = await self._read_instructions_resource(db, str(uri), server_id, user, token_teams)
+                    content_resolved = True
+
                 # Check if resource's gateway is in direct_proxy mode
                 # First, try to find the resource to get its gateway
                 # Check for template
 
-                if resource_db is None and uri is not None:  # and "{" in uri and "}" in uri:
+                if resource_db is None and uri is not None and not content_resolved:  # and "{" in uri and "}" in uri:
                     # Matches uri (modified value from pluggins if applicable)
                     # with uri from resource DB
                     # if uri is of type resource template then resource is retreived from DB
@@ -2906,7 +2947,7 @@ class ResourceService(BaseService):
                         if check_inactivity:
                             raise ResourceNotFoundError(f"Resource '{resource_uri}' exists but is inactive")
 
-                if resource_db is None:
+                if resource_db is None and not content_resolved:
                     if resource_uri:
                         # if resource_uri is provided
                         # modified uri have templatized resource with prefilled value
