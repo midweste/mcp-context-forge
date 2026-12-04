@@ -1228,6 +1228,7 @@ With `JSON_RESPONSE_ENABLED=true`, a 2026-07-28 request carrying `_meta.progress
 | Setting                    | Description            | Default | Options    |
 | -------------------------- | ---------------------- | ------- | ---------- |
 | `FEDERATION_TIMEOUT`       | Gateway timeout (secs) | `30`    | int > 0    |
+| `INSTRUCTIONS_POINTERS` | Serve upstream instructions as `instructions://<slug>` resources of a virtual server, with pointers at the start of its instructions text. See [Upstream instructions as resources](api-usage.md#upstream-instructions-as-resources) | `none` (off) | `none`, `summary`, `full` |
 
 Federated (upstream) MCP connections also honor `MCP_CLIENT_CONNECT_MODE`, which selects modern protocol negotiation (2026-07-28 via `server/discover`) or the legacy `initialize` handshake. See [Upstream MCP Connect Mode](#outbound-mcp-connect-mode-gateway-mcp-servers).
 

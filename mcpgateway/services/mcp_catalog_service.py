@@ -30,6 +30,8 @@ from mcpgateway.observability import create_span, set_span_attribute
 from mcpgateway.plugins.catalog_hooks import apply_catalog_list_hook
 from mcpgateway.services.prompt_service import PromptService
 from mcpgateway.services.resource_service import ResourceService
+from mcpgateway.services.server_instructions import instructions_resource, self_instructions_resource, server_visible, visible_upstream_instructions
+from mcpgateway.services.server_service import ServerService
 from mcpgateway.services.tool_service import ToolService
 from mcpgateway.utils.gateway_access import check_gateway_access, extract_gateway_id_from_headers
 from mcpgateway.utils.correlation_id import get_correlation_id
@@ -231,6 +233,75 @@ def log_proxy_catalog_failure(gateway_id: str, method: str, error: Exception) ->
     logger.warning("MCP proxy catalog failed: %s", orjson.dumps(diagnostic).decode())
 
 
+async def _instructions_page_items(db: Session, server_id: str, user_email: str | None, token_teams: list[str] | None, offset: int, *, model_items: bool) -> list[tuple[Any, Any]]:
+    """Return the ``instructions://`` resources of a virtual server after the database rows.
+
+    The first item is ``instructions://`` when the server sends a non-empty instructions text.
+    One item for each visible upstream with text follows. Each item carries the position
+    ``("instructions", index)``, so a cursor can continue after it. A caller that cannot
+    see the server gets no items. A lookup failure gives no items and does not fail the list.
+
+    Args:
+        db: Request database session.
+        server_id: Virtual server scope.
+        user_email: Canonical authenticated identity.
+        token_teams: Canonical Layer-1 visibility scope.
+        offset: Index of the first item to return.
+        model_items: Preserve SDK models for transport adapters.
+
+    Returns:
+        The ``(position, item)`` pairs that the ``catalog_list_post`` hook keeps.
+    """
+    try:
+        if not server_visible(db, server_id, user_email, token_teams):
+            return []
+        entries = visible_upstream_instructions(db, server_id, user_email, token_teams)
+        items = []
+        if ServerService.resolve_instructions_in_session(db, server_id, user_email, token_teams, entries=entries):
+            items.append(self_instructions_resource(model_items=model_items))
+        items.extend(instructions_resource(entry, model_items=model_items) for entry in entries)
+    except Exception:  # noqa: BLE001 — instructions are advisory; never fail a list over them
+        logger.warning("Could not list instructions resources for server %s; listing none", server_id, exc_info=True)
+        return []
+    batch = [(("instructions", index), item) for index, item in enumerate(items) if index >= offset]
+    return await apply_catalog_list_hook("resources/list", batch, server_id=server_id, user_email=user_email)
+
+
+def _instructions_resources_listed(method: str, server_id: str | None) -> bool:
+    """Return True when a list call includes the ``instructions://`` resources.
+
+    The resources exist only on a virtual server and only when ``instructions_pointers`` is ``summary`` or ``full``.
+
+    Args:
+        method: MCP list method.
+        server_id: Virtual server scope, or None.
+
+    Returns:
+        bool: True for ``resources/list`` on a virtual server with pointers on.
+    """
+    return method == "resources/list" and bool(server_id) and settings.instructions_pointers != "none"
+
+
+def _cursor_position(position: Any) -> dict[str, Any]:
+    """Return the cursor payload that continues after one list item.
+
+    Args:
+        position: A database row id, or ``("instructions", index)`` for an ``instructions://`` item.
+
+    Returns:
+        The continuation position.
+
+    Examples:
+        >>> _cursor_position("abc")
+        {'after': 'abc'}
+        >>> _cursor_position(("instructions", 2))
+        {'instructions': 3}
+    """
+    if isinstance(position, tuple):
+        return {"instructions": position[1] + 1}
+    return {"after": position}
+
+
 async def list_catalog_page(
     db: Session,
     method: str,
@@ -284,10 +355,15 @@ async def list_catalog_page(
 
         expires = int(time.time()) + settings.mcp_list_cursor_ttl_seconds
         after = None
+        instructions_offset = None
         if cursor is not None:
             position = decode_cursor(cursor, scope)
             after = position.get("after")
-            if not isinstance(after, str) or not after or len(after) > 36:
+            instructions_offset = position.get("instructions")
+            if instructions_offset is not None:
+                if not _instructions_resources_listed(method, server_id) or not isinstance(instructions_offset, int) or isinstance(instructions_offset, bool) or instructions_offset < 0:
+                    raise JSONRPCError(-32602, "Invalid MCP database cursor")
+            elif not isinstance(after, str) or not after or len(after) > 36:
                 raise JSONRPCError(-32602, "Invalid MCP database cursor")
             expires = position["expires"]
         service = service_type()
@@ -298,11 +374,13 @@ async def list_catalog_page(
             query = query.where(Resource.uri_template.isnot(None) if method == "resources/templates/list" else Resource.uri_template.is_(None))
         query = await service._apply_access_control(query, db, user_email, token_teams)  # pylint: disable=protected-access
         size = settings.mcp_list_page_size
-        items: list[tuple[str, Any]] = []
-        while len(items) <= size:
+        items: list[tuple[Any, Any]] = []
+        rows_exhausted = instructions_offset is not None
+        while not rows_exhausted and len(items) <= size:
             batch_query = query.where(model.id > after) if after is not None else query
             rows: Sequence[Tool | Resource | Prompt] = db.execute(batch_query.order_by(model.id.asc()).limit(size + 1)).scalars().all()
             if not rows:
+                rows_exhausted = True
                 break
             batch: list[tuple[str, Any]] = []
             for row in rows:
@@ -312,10 +390,13 @@ async def list_catalog_page(
                     batch.append((row.id, item))
             items.extend(await apply_catalog_list_hook(method, batch, server_id=server_id, user_email=user_email))
             if len(rows) < size + 1:
+                rows_exhausted = True
                 break
+        if rows_exhausted and _instructions_resources_listed(method, server_id) and len(items) <= size:
+            items.extend(await _instructions_page_items(db, server_id, user_email, token_teams, instructions_offset or 0, model_items=model_items))
         result = {result_key: [item for _, item in items[:size]]}
         if len(items) > size:
-            result["nextCursor"] = encode_cursor(scope, expires, {"after": items[size - 1][0]})
+            result["nextCursor"] = encode_cursor(scope, expires, _cursor_position(items[size - 1][0]))
         set_span_attribute(span, "mcp.catalog.count", len(result[result_key]))
         set_span_attribute(span, "mcp.catalog.has_more", "nextCursor" in result)
         return result
