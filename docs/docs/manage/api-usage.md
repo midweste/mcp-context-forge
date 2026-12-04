@@ -975,6 +975,36 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" \
 A request that omits `instructions` leaves the override unchanged. The maximum length is 8192 characters.
 The Admin UI shows the same field as **Instructions** on the create and edit forms. A blank field means `null`.
 
+#### Upstream instructions as resources
+
+Set `INSTRUCTIONS_POINTERS` to `summary` or `full` to make each virtual server offer the instructions text of its upstream servers as resources.
+With the default `none`, `resources/list` and `resources/read` do not change, and the gateway serves no `instructions://` resources.
+
+`resources/list` on `/servers/{id}/mcp` shows one `instructions://<slug>` resource for each enabled upstream gateway
+that sent text and that the caller can see. `<slug>` is the gateway slug, which is also the start of the gateway's tool names.
+The `size` of each item is the length of the text in UTF-8 bytes.
+`resources/read` returns the text verbatim. A read accepts `-` or `_` in the slug.
+When two upstream gateways of one virtual server have the same slug, each URI gets the suffix `~<first 8 characters of the gateway id>`.
+`instructions://` returns the instructions text of the virtual server itself. `resources/list` shows it as
+`server_instructions` when that text is not empty.
+A caller that cannot see the virtual server gets no `instructions://` items, and a read returns `Unknown resource`.
+
+The setting also adds pointers to these resources at the start of the instructions text of the handshake:
+
+- `none` (default): no resources and no pointers. The text follows the rules above.
+- `summary`: one paragraph that tells the client how to find the URI from a tool name.
+- `full`: one line for each `instructions://` URI, with the gateway name and the text length.
+
+With `summary` or `full`, the operator override or the default text follows the pointers.
+An empty override (`""`) sends no `instructions` field in every mode, also no pointers.
+A single-upstream virtual server then sends the pointers only. The client reads the upstream text as a resource.
+
+The gateway stores up to `CONTENT_MAX_RESOURCE_SIZE` bytes of upstream text and logs a warning when it cuts the text.
+The `instructions` field of a single-upstream virtual server keeps the limit of 8192 characters.
+
+These resources are not available on the global `/mcp` endpoint, through direct-proxy gateways, or through the admin REST API.
+They do not support `resources/subscribe`. An upstream resource with an `instructions://` URI is hidden by the gateway resource of the same URI.
+
 !!! note "When upstream text changes"
     The gateway stores the upstream text when it connects to the upstream server and when it refreshes the gateway.
     A change on the upstream server reaches clients after the next refresh, not on the next request.

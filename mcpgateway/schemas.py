@@ -4930,8 +4930,8 @@ class GatewayRead(BaseModelWithConfigDict):
             auth_query_params = getattr(data, "auth_query_params", None)
             if auth_query_params and isinstance(auth_query_params, dict):
                 # Convert ORM to dict for modification, preserving all attributes
-                # Start with table columns
-                data_dict = {c.name: getattr(data, c.name) for c in data.__table__.columns}
+                # Start with table columns. GatewayRead has no upstream_instructions field, and the deferred column needs a database load.
+                data_dict = {c.name: getattr(data, c.name) for c in data.__table__.columns if c.name != "upstream_instructions"}
                 # Preserve dynamically added attributes like 'team' (from relationships)
                 for attr in ["team"]:
                     if hasattr(data, attr):

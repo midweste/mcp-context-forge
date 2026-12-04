@@ -25,11 +25,17 @@ The ``fast-time-server`` image pinned in ``docker-compose.yml`` sends the text
 server must send the same text. To test another image, set ``FAST_TIME_INSTRUCTIONS`` to
 the text that image sends. An empty value means that the image sends no ``instructions`` field.
 
+The ``instructions://`` scenarios start 2 upstream MCP servers in the test process and
+register them as gateways. Each upstream server sends its own instructions text.
+
 Environment variables consumed:
-    MCP_CLI_BASE_URL        Gateway URL (default: http://127.0.0.1:8080)
-    JWT_SECRET_KEY          JWT signing secret of the target gateway.
-    PLATFORM_ADMIN_EMAIL    Bootstrap admin email.
-    FAST_TIME_INSTRUCTIONS  Text that the ``fast_time`` upstream server sends (default: the text of the pinned image).
+    MCP_CLI_BASE_URL                Gateway URL (default: http://127.0.0.1:8080)
+    JWT_SECRET_KEY                  JWT signing secret of the target gateway.
+    PLATFORM_ADMIN_EMAIL            Bootstrap admin email.
+    FAST_TIME_INSTRUCTIONS          Text that the ``fast_time`` upstream server sends (default: the text of the pinned image).
+    MCP_INSTRUCTIONS_UPSTREAM_HOST  Host name at which the gateway reaches the test upstream servers
+                                    (default: 127.0.0.1; use host.docker.internal for a gateway in Docker).
+    INSTRUCTIONS_POINTERS           The ``INSTRUCTIONS_POINTERS`` value of the gateway under test (default: none).
 
 Usage:
     pytest tests/live_gateway/mcp/test_server_instructions.py -v
@@ -39,19 +45,21 @@ Usage:
 from __future__ import annotations
 
 # Standard
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import os
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Iterator
 import uuid
 
 # Third-Party
 import httpx
+from mcp.server.mcpserver import MCPServer
 import pytest
 
 # First-Party
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS
 from tests.helpers.auth import make_test_jwt
+from tests.live_gateway.fixtures.resource_templates import serve_mcp_upstream
 from tests.live_gateway.helpers.mcp_test_helpers import ADMIN_EMAIL, BASE_URL, build_initialize, JWT_SECRET, skip_no_gateway
 
 pytestmark = [pytest.mark.e2e, skip_no_gateway]
@@ -300,3 +308,324 @@ def test_update_changes_text_on_next_handshake(era: str, api: httpx.Client, loca
     assert response.status_code == 200, response.text
     assert response.json()["instructions"] is None
     _assert_instructions(_handshake_result(path, era), DEFAULT_SERVER_INSTRUCTIONS)
+
+
+# ---------------------------------------------------------------------------
+# instructions:// resources
+# ---------------------------------------------------------------------------
+UPSTREAM_HOST = os.getenv("MCP_INSTRUCTIONS_UPSTREAM_HOST", "127.0.0.1")
+POINTER_MODE = os.getenv("INSTRUCTIONS_POINTERS", "none")
+LONG_INSTRUCTIONS = "".join(f"Rule {index}: read the docs before you call the tool.\n" for index in range(400))
+SHORT_INSTRUCTIONS = "Call the echo tool with plain text only."
+SELF_URI = "instructions://"
+
+
+def _rpc(path: str, method: str, params: dict[str, Any], token: str | None = None) -> dict[str, Any]:
+    """Send one JSON-RPC request to an MCP endpoint and return the decoded envelope.
+
+    Args:
+        path: Endpoint path, for example ``/servers/<id>/mcp/``.
+        method: JSON-RPC method.
+        params: JSON-RPC params.
+        token: Bearer token. The default is the admin token.
+
+    Returns:
+        The JSON-RPC response message.
+    """
+    headers = _headers()
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    response = httpx.post(f"{BASE_URL}{path}", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, timeout=30.0)
+    assert response.status_code == 200, f"{method} failed: {response.status_code} {response.text[:300]}"
+    return _jsonrpc_payload(response)
+
+
+def _instructions_uris(path: str, token: str | None = None) -> list[str]:
+    """Return the ``instructions://`` URIs that ``resources/list`` shows, across every page.
+
+    Args:
+        path: Endpoint path of the virtual server.
+        token: Bearer token. The default is the admin token.
+
+    Returns:
+        The URIs in list order.
+    """
+    uris: list[str] = []
+    cursor = None
+    while True:
+        payload = _rpc(path, "resources/list", {"cursor": cursor} if cursor else {}, token)
+        assert "result" in payload, payload
+        uris.extend(item["uri"] for item in payload["result"]["resources"] if item["uri"].startswith(SELF_URI))
+        cursor = payload["result"].get("nextCursor")
+        if not cursor:
+            return uris
+
+
+def _read_text(path: str, uri: str, token: str | None = None) -> dict[str, Any]:
+    """Read a resource and return the JSON-RPC response message.
+
+    Args:
+        path: Endpoint path of the virtual server.
+        uri: Resource URI.
+        token: Bearer token. The default is the admin token.
+
+    Returns:
+        The JSON-RPC response message.
+    """
+    return _rpc(path, "resources/read", {"uri": uri}, token)
+
+
+@contextmanager
+def _upstream(instructions: str) -> Iterator[str]:
+    """Run an MCP upstream server that sends the given instructions text.
+
+    Args:
+        instructions: The instructions text of the upstream server.
+
+    Yields:
+        The URL at which the gateway reaches the upstream server.
+    """
+    label = f"instr{uuid.uuid4().hex[:8]}"
+    upstream = MCPServer(label, instructions=instructions)
+
+    @upstream.tool()
+    def echo(text: str) -> str:
+        """Return the text unchanged.
+
+        Args:
+            text: Any text.
+
+        Returns:
+            The same text.
+        """
+        return text
+
+    with serve_mcp_upstream(upstream, UPSTREAM_HOST, label) as port:
+        yield f"http://{UPSTREAM_HOST}:{port}/mcp/"
+
+
+@pytest.fixture(scope="module")
+def instructions_gateways(api: httpx.Client) -> Generator[dict[str, dict[str, Any]], None, None]:
+    """Register 2 upstream servers with instructions text: one public, one private to the admin.
+
+    Args:
+        api: Admin REST client.
+
+    Yields:
+        ``{"public": gateway, "private": gateway}``. Each gateway dict has ``id``, ``slug``, ``text`` and ``tool_ids``.
+    """
+    created: list[str] = []
+    gateways: dict[str, dict[str, Any]] = {}
+    with _upstream(LONG_INSTRUCTIONS) as public_url, _upstream(SHORT_INSTRUCTIONS) as private_url:
+        try:
+            for key, url, text, visibility in (("public", public_url, LONG_INSTRUCTIONS, "public"), ("private", private_url, SHORT_INSTRUCTIONS, "private")):
+                response = api.post("/gateways", json={"name": f"instr-{key}-{uuid.uuid4().hex[:6]}", "url": url, "transport": "STREAMABLEHTTP", "visibility": visibility})
+                assert response.status_code in (200, 201), response.text
+                gateway = response.json()
+                created.append(gateway["id"])
+                tools = api.get("/tools", params={"gateway_id": gateway["id"], "limit": 0})
+                tools.raise_for_status()
+                gateways[key] = {"id": gateway["id"], "slug": gateway["slug"], "text": text, "tool_ids": [tool["id"] for tool in tools.json()]}
+                assert gateways[key]["tool_ids"], f"gateway {key} federates no tools"
+            yield gateways
+        finally:
+            for gateway_id in created:
+                with suppress(Exception):
+                    api.delete(f"/gateways/{gateway_id}")
+
+
+@contextmanager
+def _instructions_server(api: httpx.Client, instructions_gateways: dict[str, dict[str, Any]], visibility: str) -> Iterator[str]:
+    """Create a virtual server over both instructions upstreams and delete it afterwards.
+
+    Args:
+        api: Admin REST client.
+        instructions_gateways: The registered upstream gateways.
+        visibility: Visibility of the virtual server.
+
+    Yields:
+        The server identifier.
+    """
+    tool_ids = instructions_gateways["public"]["tool_ids"] + instructions_gateways["private"]["tool_ids"]
+    server = {"name": f"instructions-{uuid.uuid4().hex[:8]}", "associated_tools": tool_ids}
+    response = api.post("/servers", json={"server": server, "team_id": None, "visibility": visibility})
+    assert response.status_code in (200, 201), response.text
+    server_id = response.json()["id"]
+    try:
+        yield server_id
+    finally:
+        with suppress(Exception):
+            api.delete(f"/servers/{server_id}")
+
+
+@pytest.fixture
+def public_server(api: httpx.Client, instructions_gateways: dict[str, dict[str, Any]]) -> Generator[str, None, None]:
+    """Create a public virtual server over both instructions upstreams.
+
+    Args:
+        api: Admin REST client.
+        instructions_gateways: The registered upstream gateways.
+
+    Yields:
+        The server identifier. The fixture deletes the server at teardown.
+    """
+    with _instructions_server(api, instructions_gateways, "public") as server_id:
+        yield server_id
+
+
+@pytest.fixture
+def private_server(api: httpx.Client, instructions_gateways: dict[str, dict[str, Any]]) -> Generator[str, None, None]:
+    """Create a virtual server over both instructions upstreams that only the admin can see.
+
+    Args:
+        api: Admin REST client.
+        instructions_gateways: The registered upstream gateways.
+
+    Yields:
+        The server identifier. The fixture deletes the server at teardown.
+    """
+    with _instructions_server(api, instructions_gateways, "private") as server_id:
+        yield server_id
+
+
+pointers_on = pytest.mark.skipif(POINTER_MODE == "none", reason="instructions:// resources exist only with INSTRUCTIONS_POINTERS summary or full")
+
+
+@pytest.fixture(scope="module")
+def public_only_token(api: httpx.Client) -> str:
+    """Create a non-admin user that may read resources, and return a public-only token for that user.
+
+    Args:
+        api: Admin REST client.
+
+    Returns:
+        A token with ``teams: []``.
+    """
+    email = f"instructions-reader-{uuid.uuid4().hex[:8]}@example.com"
+    role = api.post(
+        "/rbac/roles",
+        json={
+            "name": f"instructions-reader-{uuid.uuid4().hex[:8]}",
+            "description": "Read MCP resources",
+            "scope": "global",
+            "permissions": ["servers.read", "servers.use", "resources.read", "tools.read"],
+        },
+    )
+    assert role.status_code == 200, role.text
+    user = {"email": email, "password": "Corr3ct-Horse-Battery-Staple!", "full_name": email, "is_admin": False}  # pragma: allowlist secret
+    assert api.post("/auth/email/admin/users", json=user).status_code == 201
+    assert api.post(f"/rbac/users/{email}/roles", json={"role_id": role.json()["id"], "scope": "global"}).status_code == 200
+    return make_test_jwt(email, is_admin=False, teams=[], secret=JWT_SECRET)
+
+
+@pointers_on
+def test_server_lists_and_reads_one_instructions_resource_per_upstream(public_server: str, instructions_gateways: dict[str, dict[str, Any]]) -> None:
+    """A server over 2 upstreams lists 2 instructions:// resources and reads each text verbatim."""
+    path = f"/servers/{public_server}/mcp/"
+    expected = {f"instructions://{gateway['slug']}": gateway["text"] for gateway in instructions_gateways.values()}
+    assert sorted(_instructions_uris(path)) == sorted([SELF_URI, *expected])
+    for uri, text in expected.items():
+        payload = _read_text(path, uri)
+        assert "result" in payload, payload
+        assert payload["result"]["contents"][0]["text"] == text
+    assert len(LONG_INSTRUCTIONS) > 8192
+
+
+@pointers_on
+def test_read_accepts_the_other_separator(public_server: str, instructions_gateways: dict[str, dict[str, Any]]) -> None:
+    """A read with _ in place of - (or - in place of _) in the slug returns the same text."""
+    slug = instructions_gateways["public"]["slug"]
+    other = slug.replace("-", "_") if "-" in slug else slug.replace("_", "-")
+    payload = _read_text(f"/servers/{public_server}/mcp/", f"instructions://{other}")
+    assert payload["result"]["contents"][0]["text"] == LONG_INSTRUCTIONS
+
+
+@pointers_on
+@pytest.mark.parametrize("era", ERAS)
+def test_bare_uri_returns_the_connect_text(era: str, public_server: str) -> None:
+    """instructions:// returns the instructions text of the handshake."""
+    path = f"/servers/{public_server}/mcp/"
+    handshake = _handshake_result(path, era).get("instructions", "")
+    payload = _read_text(path, "instructions://")
+    assert "result" in payload, payload
+    assert payload["result"]["contents"][0].get("text", "") == handshake
+
+
+@pytest.mark.parametrize("era", ERAS)
+def test_connect_text_follows_the_pointer_setting(era: str, public_server: str, instructions_gateways: dict[str, dict[str, Any]]) -> None:
+    """The handshake text has no pointers in mode none, and starts with them in summary and full."""
+    text = _handshake_result(f"/servers/{public_server}/mcp/", era).get("instructions", "")
+    assert LONG_INSTRUCTIONS not in text and SHORT_INSTRUCTIONS not in text
+    if POINTER_MODE == "none":
+        assert text == DEFAULT_SERVER_INSTRUCTIONS
+        return
+    assert text.startswith("MCP servers federated here")
+    assert text.endswith(DEFAULT_SERVER_INSTRUCTIONS)
+    if POINTER_MODE == "full":
+        for gateway in instructions_gateways.values():
+            assert f"instructions://{gateway['slug']} " in text
+
+
+@pointers_on
+def test_caller_without_access_to_an_upstream_gets_neither_entry_nor_text(public_server: str, instructions_gateways: dict[str, dict[str, Any]], public_only_token: str) -> None:
+    """A public-only caller sees the public upstream entry only, and the private upstream read fails."""
+    path = f"/servers/{public_server}/mcp/"
+    public_uri = f"instructions://{instructions_gateways['public']['slug']}"
+    private_uri = f"instructions://{instructions_gateways['private']['slug']}"
+    assert _instructions_uris(path, public_only_token) == [SELF_URI, public_uri]
+    assert _read_text(path, public_uri, public_only_token)["result"]["contents"][0]["text"] == LONG_INSTRUCTIONS
+    denied = _read_text(path, private_uri, public_only_token)
+    assert "error" in denied, denied
+    assert "Unknown resource" in denied["error"]["message"]
+    assert SHORT_INSTRUCTIONS not in json.dumps(denied)
+
+
+@pointers_on
+def test_unknown_instructions_uri_is_an_unknown_resource(public_server: str) -> None:
+    """A slug that is not an upstream of the server gives the same error as any unknown resource."""
+    payload = _read_text(f"/servers/{public_server}/mcp/", "instructions://no-such-upstream")
+    assert "error" in payload, payload
+    assert "Unknown resource" in payload["error"]["message"]
+
+
+@pytest.mark.skipif(POINTER_MODE != "none", reason="checks the default INSTRUCTIONS_POINTERS=none")
+def test_mode_none_lists_and_reads_no_instructions_resources(public_server: str, instructions_gateways: dict[str, dict[str, Any]]) -> None:
+    """With the default none, the server lists no instructions:// items and a read is an unknown resource."""
+    path = f"/servers/{public_server}/mcp/"
+    assert _instructions_uris(path) == []
+    for uri in (SELF_URI, f"instructions://{instructions_gateways['public']['slug']}"):
+        payload = _read_text(path, uri)
+        assert "error" in payload, payload
+        assert "Unknown resource" in payload["error"]["message"]
+
+
+@pointers_on
+def test_caller_that_cannot_see_the_server_gets_no_instructions(private_server: str, instructions_gateways: dict[str, dict[str, Any]], public_only_token: str) -> None:
+    """A public-only caller of a private server gets no instructions:// item and no text, also of the public upstream."""
+    path = f"/servers/{private_server}/mcp/"
+    assert sorted(_instructions_uris(path)) == sorted([SELF_URI, *(f"instructions://{gateway['slug']}" for gateway in instructions_gateways.values())])
+    response = httpx.post(
+        f"{BASE_URL}{path}",
+        headers={**_headers(), "Authorization": f"Bearer {public_only_token}"},
+        json={"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+        timeout=30.0,
+    )
+    if response.status_code == 200:
+        listed = _jsonrpc_payload(response)
+        assert not [item for item in listed.get("result", {}).get("resources", []) if item["uri"].startswith(SELF_URI)], listed
+    else:
+        assert response.status_code in (401, 403, 404), response.text
+    for uri in (SELF_URI, f"instructions://{instructions_gateways['public']['slug']}"):
+        response = httpx.post(
+            f"{BASE_URL}{path}",
+            headers={**_headers(), "Authorization": f"Bearer {public_only_token}"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}},
+            timeout=30.0,
+        )
+        assert LONG_INSTRUCTIONS not in response.text
+        if response.status_code == 200:
+            denied = _jsonrpc_payload(response)
+            assert "error" in denied, denied
+            assert "Unknown resource" in denied["error"]["message"]
+        else:
+            assert response.status_code in (401, 403, 404), response.text

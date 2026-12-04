@@ -3761,11 +3761,9 @@ class TestGatewayService:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("connector", ["connect_to_sse_server", "connect_to_streamablehttp_server", "_connect_to_sse_server_without_validation"])
-    async def test_connectors_truncate_oversized_upstream_instructions(self, gateway_service, connector):
-        """Upstream instructions that exceed MAX_DESCRIPTION_LENGTH are truncated at ingest."""
-        from mcpgateway.common.validators import SecurityValidator  # pylint: disable=import-outside-toplevel
-
-        oversized = "x" * (SecurityValidator.MAX_DESCRIPTION_LENGTH + 100)
+    async def test_connectors_truncate_oversized_upstream_instructions(self, gateway_service, connector, caplog):
+        """Upstream instructions longer than the resource content limit are cut at ingest, and the cut is logged."""
+        oversized = "x" * (settings.content_max_resource_size + 100)
         client = AsyncMock()
         client.server_capabilities = MagicMock()
         client.server_capabilities.model_dump = MagicMock(return_value={})
@@ -3774,12 +3772,31 @@ class TestGatewayService:
         proxy = AsyncMock()
         proxy.__aenter__.return_value = client
 
+        with patch("mcpgateway.services.gateway_service.mcp_proxy_client", return_value=proxy), caplog.at_level("WARNING", logger="mcpgateway.services.server_instructions"):
+            result = await getattr(gateway_service, connector)("https://test.example.com/mcp")
+
+        assert result[5] == oversized[: settings.content_max_resource_size]
+        assert any("test.example.com" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("connector", ["connect_to_sse_server", "connect_to_streamablehttp_server", "_connect_to_sse_server_without_validation"])
+    async def test_connectors_keep_upstream_instructions_longer_than_a_description(self, gateway_service, connector):
+        """Upstream instructions longer than the description limit are stored verbatim (regression: cut at 8192)."""
+        from mcpgateway.common.validators import SecurityValidator  # pylint: disable=import-outside-toplevel
+
+        long_text = "y" * (SecurityValidator.MAX_DESCRIPTION_LENGTH + 2517)
+        client = AsyncMock()
+        client.server_capabilities = MagicMock()
+        client.server_capabilities.model_dump = MagicMock(return_value={})
+        client.instructions = long_text
+        client.list_tools.return_value = SimpleNamespace(tools=[])
+        proxy = AsyncMock()
+        proxy.__aenter__.return_value = client
+
         with patch("mcpgateway.services.gateway_service.mcp_proxy_client", return_value=proxy):
             result = await getattr(gateway_service, connector)("https://test.example.com/mcp")
 
-        stored_instructions = result[5]
-        assert stored_instructions is not None
-        assert len(stored_instructions) == SecurityValidator.MAX_DESCRIPTION_LENGTH
+        assert result[5] == long_text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("connector", ["connect_to_sse_server", "connect_to_streamablehttp_server", "_connect_to_sse_server_without_validation"])
