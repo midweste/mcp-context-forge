@@ -31,7 +31,13 @@
 
 ### Added
 
+- **Upstream instructions as resources** ([#4693](https://github.com/IBM/mcp-context-forge/issues/4693)) - With the new setting `INSTRUCTIONS_POINTERS` set to `summary` or `full`, a virtual server offers the instructions text of each upstream gateway as the resource `instructions://<slug>`. `<slug>` is the gateway slug, which is also the start of the tool names of that gateway. `resources/read` returns the text verbatim, and `instructions://` returns the instructions text of the virtual server itself. `resources/list` shows the items after the database rows, with `size` in UTF-8 bytes. A caller sees only the items of a virtual server and of upstream gateways that the caller can see. The setting also puts pointers to the resources at the start of the handshake `instructions`: `summary` sends one paragraph with the URI rule, and `full` sends one line for each URI. A single-upstream virtual server then sends the pointers instead of the upstream text. An empty override still sends no `instructions`. The default `none` keeps `resources/list`, `resources/read` and the handshake text as before. See [Upstream instructions as resources](docs/docs/manage/api-usage.md#upstream-instructions-as-resources).
+
 - **`catalog_list_post` plugin hook** - Plugins can filter or change the items of `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results before they go to the client. The hook runs on virtual server endpoints, the public RPC endpoint and direct-proxy pages. A plugin can remove items and change kept items. It cannot add items. A violation returns JSON-RPC error `-32003`, and a plugin error returns `-32603`. See [Plugins](docs/docs/using/plugins/index.md#catalog-list-hook-details).
+
+### Changed
+
+- **Upstream instructions ingest limit** ([#4693](https://github.com/IBM/mcp-context-forge/issues/4693)) - The gateway now stores up to `CONTENT_MAX_RESOURCE_SIZE` bytes of upstream `instructions` text, instead of 8192 characters, and logs a warning when it cuts the text. The handshake `instructions` of a single-upstream virtual server keeps the limit of 8192 characters. The ORM loads `gateways.upstream_instructions` only on access, so gateway reads do not load the longer text.
 
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
