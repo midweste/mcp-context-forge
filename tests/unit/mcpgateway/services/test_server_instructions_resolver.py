@@ -441,3 +441,487 @@ async def test_rpc_initialize_team_member_reads_team_server_text(vis_seed, sessi
     """A token for the server's team reads the upstream text."""
     sid = vis_seed.server(visibility="team", team_id="team-1")
     assert await _rpc_initialize_instructions(vis_seed, session_factory, sid, "alice@example.com", ["team-1"]) == UPSTREAM_TEXT
+
+
+# ---------------------------------------------------------------------------
+# instructions:// resources and the instructions_pointers setting
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fed(session_factory, monkeypatch):
+    """Seed upstream gateways and virtual servers for instructions:// tests."""
+    # First-Party
+    from mcpgateway.config import settings  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(settings, "gateway_tool_name_separator", "_")
+    db: Session = session_factory()
+
+    def gateway(
+        slug: str, text: Optional[str] = None, *, name: Optional[str] = None, enabled: bool = True, visibility: str = "public", team_id: Optional[str] = None, gateway_id: Optional[str] = None
+    ) -> Gateway:
+        row = Gateway(
+            id=gateway_id or None,
+            name=name or slug,
+            slug=slug,
+            url=f"https://{slug}-{len(db.query(Gateway).all())}.example.com/mcp",
+            capabilities={},
+            upstream_instructions=text,
+            enabled=enabled,
+            visibility=visibility,
+            team_id=team_id,
+        )
+        db.add(row)
+        db.flush()
+        return row
+
+    def server(*gateways: Gateway, instructions: Optional[str] = None, visibility: str = "public", team_id: Optional[str] = None, owner_email: Optional[str] = None) -> str:
+        row = Server(name=f"vs{len(db.query(Server).all())}", instructions=instructions, visibility=visibility, team_id=team_id, owner_email=owner_email)
+        for up in gateways:
+            name = f"{up.slug}_t{len(db.query(Tool).all())}"
+            row.tools.append(Tool(original_name=name, custom_name=name, custom_name_slug=name, input_schema={"type": "object"}, gateway_id=up.id))
+        db.add(row)
+        db.commit()
+        return row.id
+
+    def resolve(server_id: str, mode: str, user_email: Optional[str] = None, token_teams: Optional[List[str]] = ()) -> Optional[str]:
+        monkeypatch.setattr(settings, "instructions_pointers", mode)
+        with patch("mcpgateway.services.server_service.SessionLocal", session_factory):
+            return ServerService._resolve_instructions_sync(server_id, user_email=user_email, token_teams=token_teams)  # pylint: disable=protected-access
+
+    async def read(server_id: str, uri: str, token_teams: Optional[List[str]] = None, mode: str = "summary", plugin_manager: Any = None):
+        # First-Party
+        from mcpgateway.services.resource_service import ResourceService  # pylint: disable=import-outside-toplevel
+
+        monkeypatch.setattr(settings, "instructions_pointers", mode)
+        with (
+            session_factory() as read_db,
+            patch("mcpgateway.services.server_service.SessionLocal", session_factory),
+            patch.object(ResourceService, "_get_plugin_manager", AsyncMock(return_value=plugin_manager)),
+        ):
+            return await ResourceService().read_resource(read_db, resource_uri=uri, server_id=server_id, user="user@example.com", token_teams=token_teams if token_teams is not None else [])
+
+    async def list_page(server_id: str, cursor: Any = None, token_teams: Optional[List[str]] = None, mode: str = "summary") -> dict:
+        # First-Party
+        from mcpgateway.services import mcp_catalog_service as catalog  # pylint: disable=import-outside-toplevel
+
+        monkeypatch.setattr(settings, "instructions_pointers", mode)
+        with session_factory() as list_db:
+            return await catalog.list_catalog_page(
+                list_db, "resources/list", cursor=cursor, server_id=server_id, user_email="user@example.com", token_teams=token_teams if token_teams is not None else []
+            )
+
+    yield SimpleNamespace(db=db, gateway=gateway, server=server, resolve=resolve, read=read, list_page=list_page, settings=settings)
+    db.close()
+
+
+def test_pointer_mode_none_keeps_todays_text(fed):
+    """Mode none sends today's text: default for two upstreams, verbatim text for one."""
+    multi = fed.server(fed.gateway("one", "one text"), fed.gateway("two", "two text"))
+    single = fed.server(fed.gateway("solo", UPSTREAM_TEXT))
+    assert fed.resolve(multi, "none") == DEFAULT_SERVER_INSTRUCTIONS
+    assert fed.resolve(single, "none") == UPSTREAM_TEXT
+
+
+def test_pointer_mode_none_cuts_long_single_upstream_text_to_the_description_limit(fed):
+    """Storage keeps long text, but mode none sends at most MAX_DESCRIPTION_LENGTH characters, as before."""
+    # First-Party
+    from mcpgateway.common.validators import SecurityValidator  # pylint: disable=import-outside-toplevel
+
+    long_text = "a" * (SecurityValidator.MAX_DESCRIPTION_LENGTH + 500)
+    sid = fed.server(fed.gateway("solo", long_text))
+    assert fed.resolve(sid, "none") == long_text[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
+
+
+@pytest.mark.parametrize("separator", ["_", "-"])
+def test_pointer_mode_summary_puts_the_rule_before_the_default_text(fed, separator):
+    """Summary mode sends one paragraph with the URI rule, then the default text. The example uses the configured separator."""
+    fed.settings.gateway_tool_name_separator = separator
+    sid = fed.server(fed.gateway("n8n", "n8n text"), fed.gateway("semrush", "semrush text"))
+    text = fed.resolve(sid, "summary")
+    pointers, rest = text.split("\n\n", 1)
+    assert "instructions://<server>" in pointers
+    assert f"instructions://n8n for n8n{separator}<tool>" in pointers
+    assert "resources/list" in pointers
+    assert pointers.endswith("This text: instructions://")
+    assert "n8n text" not in text and "semrush text" not in text
+    assert rest == DEFAULT_SERVER_INSTRUCTIONS
+
+
+def test_pointer_mode_full_lists_each_visible_upstream_with_text(fed):
+    """Full mode lists one line per upstream with text; an upstream without text gets no line."""
+    sid = fed.server(fed.gateway("n8n", "x" * 10709, name="n8n"), fed.gateway("grafana", "g" * 12, name="Grafana"), fed.gateway("empty"))
+    text = fed.resolve(sid, "full")
+    assert "- instructions://grafana (Grafana, 12 chars)" in text
+    assert "- instructions://n8n (n8n, 10709 chars)" in text
+    assert "instructions://empty" not in text
+    assert text.index("instructions://grafana") < text.index("instructions://n8n")
+
+
+def test_summary_example_uses_a_slug_without_a_duplicate_suffix(fed):
+    """The summary example names a real tool prefix, never a slug~id key."""
+    first = fed.gateway("dup", "first text", gateway_id="aaaaaaaa1111")
+    second = fed.gateway("dup", "second text", gateway_id="bbbbbbbb2222")
+    assert "(instructions://zed for zed_<tool>)" in fed.resolve(fed.server(first, second, fed.gateway("zed", "zed text")), "summary")
+    third = fed.gateway("pair", "third text", gateway_id="cccccccc3333")
+    fourth = fed.gateway("pair", "fourth text", gateway_id="dddddddd4444")
+    assert "(instructions://pair for pair_<tool>)" in fed.resolve(fed.server(third, fourth), "summary")
+
+
+@pytest.mark.parametrize("mode", ["summary", "full"])
+def test_pointers_come_before_the_operator_text(fed, mode):
+    """The operator text never hides the pointers: they come first."""
+    sid = fed.server(fed.gateway("n8n", "n8n text"), instructions="Operator text.")
+    text = fed.resolve(sid, mode)
+    assert text.startswith("MCP servers federated here")
+    assert text.endswith("\n\nOperator text.")
+
+
+@pytest.mark.parametrize("mode", ["none", "summary", "full"])
+def test_empty_override_sends_nothing_in_every_mode(fed, mode):
+    """An empty override means no instructions: no operator text, no default text, no pointers."""
+    sid = fed.server(fed.gateway("n8n", "n8n text"), fed.gateway("other", "other text"), instructions="")
+    assert fed.resolve(sid, mode) is None
+
+
+@pytest.mark.parametrize("mode", ["summary", "full"])
+def test_single_upstream_sends_pointers_without_its_text(fed, mode):
+    """A single-upstream server in summary or full mode sends pointers only; the text is a resource."""
+    sid = fed.server(fed.gateway("solo", UPSTREAM_TEXT))
+    text = fed.resolve(sid, mode)
+    assert UPSTREAM_TEXT not in text
+    assert DEFAULT_SERVER_INSTRUCTIONS not in text
+    assert "instructions://solo" in text
+
+
+def test_invisible_and_disabled_upstreams_get_no_pointer(fed):
+    """A team gateway that the caller cannot see and a disabled gateway get no pointer line."""
+    sid = fed.server(fed.gateway("open", "open text"), fed.gateway("secret", "secret text", visibility="team", team_id="team-1"), fed.gateway("off", "off text", enabled=False))
+    text = fed.resolve(sid, "full", user_email="user@example.com", token_teams=["team-2"])
+    assert "instructions://open" in text
+    assert "instructions://secret" not in text
+    assert "instructions://off" not in text
+    assert "instructions://secret" in fed.resolve(sid, "full", user_email="user@example.com", token_teams=["team-1"])
+
+
+def test_no_visible_upstream_text_keeps_todays_text(fed):
+    """With no visible upstream text, summary mode sends today's text and no pointers."""
+    sid = fed.server(fed.gateway("secret", "secret text", visibility="team", team_id="team-1"))
+    assert fed.resolve(sid, "summary", user_email="user@example.com", token_teams=[]) == DEFAULT_SERVER_INSTRUCTIONS
+
+
+def test_duplicate_slugs_get_gateway_id_suffixes(fed):
+    """Two upstreams with the same slug each get instructions://<slug>~<first 8 of the gateway id>."""
+    first = fed.gateway("dup", "first text", gateway_id="aaaaaaaa1111")
+    second = fed.gateway("dup", "second text", gateway_id="bbbbbbbb2222")
+    text = fed.resolve(fed.server(first, second), "full")
+    assert "instructions://dup~aaaaaaaa " in text
+    assert "instructions://dup~bbbbbbbb " in text
+
+
+@pytest.mark.asyncio
+async def test_read_returns_upstream_text_verbatim_beyond_the_description_limit(fed):
+    """A read returns the stored text whole, also above 8192 characters."""
+    long_text = "".join(f"line {index}\n" for index in range(2000))
+    sid = fed.server(fed.gateway("n8n", long_text), fed.gateway("other", "other text"))
+    content = await fed.read(sid, "instructions://n8n")
+    assert content.text == long_text
+    assert content.uri == "instructions://n8n"
+    assert content.mime_type == "text/markdown"
+
+
+@pytest.mark.asyncio
+async def test_read_follows_a_refresh_of_the_upstream_text(fed):
+    """A new stored text (as after a gateway refresh) is what the next read returns."""
+    up = fed.gateway("n8n", "old text")
+    sid = fed.server(up)
+    assert (await fed.read(sid, "instructions://n8n")).text == "old text"
+    fed.db.query(Gateway).filter(Gateway.id == up.id).update({"upstream_instructions": "new text"})
+    fed.db.commit()
+    assert (await fed.read(sid, "instructions://n8n")).text == "new text"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["instructions://vito_write", "instructions://vito-write", "instructions://vito--write"])
+async def test_read_accepts_either_separator_in_the_slug(fed, requested):
+    """A read matches the slug with - or _ as the separator."""
+    sid = fed.server(fed.gateway("vito-write", "write text"), fed.gateway("vito", "read text"))
+    assert (await fed.read(sid, requested)).text == "write text"
+    assert (await fed.read(sid, "instructions://vito")).text == "read text"
+
+
+@pytest.mark.asyncio
+async def test_read_duplicate_slug_uses_the_suffix(fed):
+    """Each duplicate slug resolves through its suffixed URI only."""
+    first = fed.gateway("dup", "first text", gateway_id="aaaaaaaa1111")
+    second = fed.gateway("dup", "second text", gateway_id="bbbbbbbb2222")
+    sid = fed.server(first, second)
+    assert (await fed.read(sid, "instructions://dup~aaaaaaaa")).text == "first text"
+    assert (await fed.read(sid, "instructions://dup~bbbbbbbb")).text == "second text"
+    # First-Party
+    from mcpgateway.services.resource_service import ResourceNotFoundError  # pylint: disable=import-outside-toplevel
+
+    with pytest.raises(ResourceNotFoundError):
+        await fed.read(sid, "instructions://dup")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["summary", "full"])
+async def test_bare_uri_returns_the_connect_text(fed, mode):
+    """instructions:// returns the same text that the server sends at connect time."""
+    sid = fed.server(fed.gateway("n8n", "n8n text"), fed.gateway("other", "other text"), instructions="Operator text.")
+    content = await fed.read(sid, "instructions://", mode=mode)
+    assert content.text == fed.resolve(sid, mode, user_email="user@example.com", token_teams=[])
+    assert content.text.endswith("Operator text.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "uri",
+    ["instructions://missing", "instructions://member-of-other-server", "instructions://secret", "instructions://off", "instructions://notext"],
+)
+async def test_read_rejects_unknown_non_member_invisible_disabled_and_empty_upstreams(fed, uri):
+    """Unknown, non-member, invisible, disabled and text-less upstreams all give the same not-found error."""
+    # First-Party
+    from mcpgateway.services.resource_service import ResourceNotFoundError  # pylint: disable=import-outside-toplevel
+
+    fed.server(fed.gateway("member-of-other-server", "other server text"))
+    sid = fed.server(
+        fed.gateway("open", "open text"),
+        fed.gateway("secret", "secret text", visibility="team", team_id="team-1"),
+        fed.gateway("off", "off text", enabled=False),
+        fed.gateway("notext"),
+    )
+    with pytest.raises(ResourceNotFoundError):
+        await fed.read(sid, uri, token_teams=["team-2"])
+
+
+@pytest.mark.asyncio
+async def test_list_appends_one_item_per_visible_upstream_after_the_database_rows(fed):
+    """resources/list shows the DB resources first, then one instructions:// item per visible upstream with text."""
+    open_up = fed.gateway("open", "open text", name="Open")
+    sid = fed.server(open_up, fed.gateway("secret", "secret text", visibility="team", team_id="team-1"), fed.gateway("notext"))
+    server = fed.db.get(Server, sid)
+    server.resources.append(Resource(uri="test://db-resource", name="db-resource", visibility="public"))
+    fed.db.commit()
+    page = await fed.list_page(sid, token_teams=["team-2"])
+    assert page["resources"] == [
+        {"uri": "test://db-resource", "name": "db-resource"},
+        {"uri": "instructions://", "name": "server_instructions", "description": "This server's connect instructions", "mimeType": "text/markdown"},
+        {"uri": "instructions://open", "name": "open_instructions", "description": "Instructions from the Open MCP server", "mimeType": "text/markdown", "size": len(b"open text")},
+    ]
+    team_page = await fed.list_page(sid, token_teams=["team-1"])
+    assert [item["uri"] for item in team_page["resources"]] == ["test://db-resource", "instructions://", "instructions://open", "instructions://secret"]
+
+
+@pytest.mark.asyncio
+async def test_list_pages_across_database_rows_and_instructions_items(fed, monkeypatch):
+    """Cursors continue from DB rows into instructions:// items without loss or repeats."""
+    monkeypatch.setattr(fed.settings, "mcp_list_page_size", 2)
+    sid = fed.server(*(fed.gateway(f"up{index}", f"text {index}") for index in range(3)))
+    server = fed.db.get(Server, sid)
+    for index in range(3):
+        server.resources.append(Resource(id=f"{index:032x}", uri=f"test://r{index}", name=f"r{index}", visibility="public"))
+    fed.db.commit()
+    seen: list = []
+    cursor = None
+    while True:
+        page = await fed.list_page(sid, cursor=cursor)
+        assert len(page["resources"]) <= 2
+        seen.extend(item["uri"] for item in page["resources"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+    assert seen == ["test://r0", "test://r1", "test://r2", "instructions://", "instructions://up0", "instructions://up1", "instructions://up2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["summary", "full"])
+async def test_resources_exist_when_pointers_are_on(fed, mode):
+    """With summary or full, list shows the instructions:// items and read returns the text."""
+    sid = fed.server(fed.gateway("open", "open text"))
+    assert [item["uri"] for item in (await fed.list_page(sid, mode=mode))["resources"]] == ["instructions://", "instructions://open"]
+    assert (await fed.read(sid, "instructions://open", mode=mode)).text == "open text"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", ["instructions://", "instructions://open"])
+async def test_mode_none_lists_and_reads_no_instructions_resources(fed, uri):
+    """With the default none, resources/list and resources/read stay as before: no instructions:// items."""
+    # First-Party
+    from mcpgateway.services.resource_service import ResourceNotFoundError  # pylint: disable=import-outside-toplevel
+
+    sid = fed.server(fed.gateway("open", "open text"))
+    server = fed.db.get(Server, sid)
+    server.resources.append(Resource(uri="test://db-resource", name="db-resource", visibility="public"))
+    fed.db.commit()
+    assert [item["uri"] for item in (await fed.list_page(sid, mode="none"))["resources"]] == ["test://db-resource"]
+    with pytest.raises(ResourceNotFoundError):
+        await fed.read(sid, uri, mode="none")
+
+
+_HIDDEN_SERVERS = {
+    "private server of another user": ({"visibility": "private", "owner_email": "owner@example.com"}, ["team-1"]),
+    "team server with the wrong team": ({"visibility": "team", "team_id": "team-1"}, ["team-2"]),
+    "team server with a public-only token": ({"visibility": "team", "team_id": "team-1"}, []),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_HIDDEN_SERVERS))
+async def test_list_shows_no_items_of_a_server_the_caller_cannot_see(fed, case):
+    """A caller that cannot see the virtual server gets no instructions:// items, also for public upstreams."""
+    server_fields, token_teams = _HIDDEN_SERVERS[case]
+    sid = fed.server(fed.gateway("open", "open text"), **server_fields)
+    assert not [item for item in (await fed.list_page(sid, token_teams=token_teams))["resources"] if item["uri"].startswith("instructions://")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_HIDDEN_SERVERS))
+@pytest.mark.parametrize("uri", ["instructions://", "instructions://open"])
+async def test_read_rejects_instructions_of_a_server_the_caller_cannot_see(fed, case, uri):
+    """A caller that cannot see the virtual server reads no instructions:// resource, also of a public upstream."""
+    # First-Party
+    from mcpgateway.services.resource_service import ResourceNotFoundError  # pylint: disable=import-outside-toplevel
+
+    server_fields, token_teams = _HIDDEN_SERVERS[case]
+    sid = fed.server(fed.gateway("open", "open text"), **server_fields)
+    with pytest.raises(ResourceNotFoundError):
+        await fed.read(sid, uri, token_teams=token_teams)
+
+
+@pytest.mark.asyncio
+async def test_team_member_lists_and_reads_the_instructions_of_a_team_server(fed):
+    """The positive case of the server check: a team member sees the items of the team server."""
+    sid = fed.server(fed.gateway("open", "open text"), visibility="team", team_id="team-1")
+    assert [item["uri"] for item in (await fed.list_page(sid, token_teams=["team-1"]))["resources"]] == ["instructions://", "instructions://open"]
+    assert (await fed.read(sid, "instructions://open", token_teams=["team-1"])).text == "open text"
+
+
+@pytest.mark.asyncio
+async def test_list_keeps_the_database_rows_when_instructions_lookup_fails(fed, caplog):
+    """A failure in the instructions lookup lists no instructions:// items, logs a warning and keeps the page."""
+    sid = fed.server(fed.gateway("open", "open text"))
+    server = fed.db.get(Server, sid)
+    server.resources.append(Resource(uri="test://db-resource", name="db-resource", visibility="public"))
+    fed.db.commit()
+    with patch("mcpgateway.services.mcp_catalog_service.visible_upstream_instructions", side_effect=RuntimeError("database down")):
+        page = await fed.list_page(sid)
+    assert [item["uri"] for item in page["resources"]] == ["test://db-resource"]
+    assert f"Could not list instructions resources for server {sid}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_list_leaves_out_the_bare_uri_when_the_connect_text_is_empty(fed):
+    """An empty override sends no connect text, so resources/list shows no instructions:// item for it."""
+    sid = fed.server(fed.gateway("open", "open text"), instructions="")
+    assert [item["uri"] for item in (await fed.list_page(sid))["resources"]] == ["instructions://open"]
+
+
+@pytest.mark.asyncio
+async def test_list_pages_with_only_instructions_items(fed, monkeypatch):
+    """With no DB rows, cursors page through the bare item and the upstream items."""
+    monkeypatch.setattr(fed.settings, "mcp_list_page_size", 1)
+    sid = fed.server(fed.gateway("a", "a text"), fed.gateway("b", "b text"))
+    seen: list = []
+    cursor = None
+    while True:
+        page = await fed.list_page(sid, cursor=cursor)
+        assert len(page["resources"]) <= 1
+        seen.extend(item["uri"] for item in page["resources"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+    assert seen == ["instructions://", "instructions://a", "instructions://b"]
+
+
+@pytest.mark.asyncio
+async def test_list_without_server_has_no_instructions_items(fed):
+    """The global catalog (no server) lists no instructions:// items."""
+    fed.server(fed.gateway("open", "open text"))
+    # First-Party
+    from mcpgateway.services import mcp_catalog_service as catalog  # pylint: disable=import-outside-toplevel
+
+    page = await catalog.list_catalog_page(fed.db, "resources/list", server_id=None, user_email="user@example.com", token_teams=[])
+    assert page["resources"] == []
+
+
+@pytest.mark.asyncio
+async def test_catalog_list_post_hook_filters_instructions_items(fed):
+    """The catalog_list_post hook sees the instructions:// items like DB rows and can drop them."""
+    sid = fed.server(fed.gateway("keep", "keep text"), fed.gateway("drop", "drop text"))
+    seen: list = []
+
+    async def drop_hook(method, items, *, server_id, user_email):
+        seen.extend(item["uri"] for _, item in items)
+        return [(position, item) for position, item in items if item["uri"] != "instructions://drop"]
+
+    with patch("mcpgateway.services.mcp_catalog_service.apply_catalog_list_hook", drop_hook):
+        page = await fed.list_page(sid)
+    assert seen == ["instructions://", "instructions://drop", "instructions://keep"]
+    assert [item["uri"] for item in page["resources"]] == ["instructions://", "instructions://keep"]
+
+
+@pytest.mark.asyncio
+async def test_read_runs_resource_pre_fetch_and_post_fetch_hooks(fed):
+    """A plugin can rewrite the URI before the read and change the content after it."""
+    sid = fed.server(fed.gateway("real", "real text"))
+    calls: list = []
+
+    async def invoke_hook(hook_type, payload, *_args, **_kwargs):
+        calls.append(hook_type)
+        if hasattr(payload, "content"):
+            changed = payload.content.model_copy(update={"text": payload.content.text + " [checked]"})
+            return SimpleNamespace(modified_payload=SimpleNamespace(content=changed), metadata=None), None
+        return SimpleNamespace(modified_payload=SimpleNamespace(uri="instructions://real"), metadata=None), {}
+
+    manager = MagicMock()
+    manager.has_hooks_for.return_value = True
+    manager.invoke_hook = AsyncMock(side_effect=invoke_hook)
+    content = await fed.read(sid, "instructions://alias", plugin_manager=manager)
+    assert content.text == "real text [checked]"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_read_pre_fetch_refusal_stops_the_read(fed):
+    """A refusing resource_pre_fetch plugin stops the read of an instructions:// resource."""
+    # Third-Party
+    from cpex.framework import PluginViolationError  # pylint: disable=import-outside-toplevel
+
+    sid = fed.server(fed.gateway("real", "real text"))
+    manager = MagicMock()
+    manager.has_hooks_for.return_value = True
+    manager.invoke_hook = AsyncMock(side_effect=PluginViolationError("denied"))
+    with pytest.raises(PluginViolationError):
+        await fed.read(sid, "instructions://real", plugin_manager=manager)
+
+
+def test_upstream_instructions_column_is_deferred():
+    """Gateway rows load without the instructions text until code reads it."""
+    assert sa.inspect(Gateway).attrs.upstream_instructions.deferred is True
+
+
+def test_cap_logs_and_cuts_text_over_the_limit(monkeypatch, caplog):
+    """Text over the storage limit is cut, and the log names the source."""
+    # First-Party
+    from mcpgateway.config import settings  # pylint: disable=import-outside-toplevel
+    from mcpgateway.services.server_instructions import cap_upstream_instructions  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(settings, "content_max_resource_size", 2048)
+    with caplog.at_level("WARNING", logger="mcpgateway.services.server_instructions"):
+        assert cap_upstream_instructions("z" * 3000, "https://n8n.example.com") == "z" * 2048
+    assert "https://n8n.example.com" in caplog.text
+    caplog.clear()
+    assert cap_upstream_instructions("z" * 2048, "https://n8n.example.com") == "z" * 2048
+    assert caplog.text == ""
+
+
+def test_cap_counts_bytes_and_keeps_whole_characters(monkeypatch):
+    """The limit counts UTF-8 bytes, and a cut never splits a character."""
+    # First-Party
+    from mcpgateway.config import settings  # pylint: disable=import-outside-toplevel
+    from mcpgateway.services.server_instructions import cap_upstream_instructions  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(settings, "content_max_resource_size", 1025)
+    assert cap_upstream_instructions("é" * 600, "u") == "é" * 512

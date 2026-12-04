@@ -22,12 +22,13 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy import and_, delete, desc
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import or_, select, union, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import joinedload, selectinload, Session
 
 # First-Party
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS
+from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import Base
@@ -38,7 +39,7 @@ from mcpgateway.db import get_for_update
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
-from mcpgateway.db import server_a2a_association, server_prompt_association, server_resource_association, server_tool_association
+from mcpgateway.db import server_a2a_association
 from mcpgateway.db import ServerInterface as DbServerInterface
 from mcpgateway.db import ServerMetric, ServerMetricsHourly, SessionLocal
 from mcpgateway.db import Tool as DbTool
@@ -51,6 +52,7 @@ from mcpgateway.services.import_effects import after_import_commit, after_import
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batches, pause_rollup_during_purge
 from mcpgateway.services.performance_tracker import get_performance_tracker
+from mcpgateway.services.server_instructions import instructions_visible, pointer_text, server_gateway_ids, server_visible, UpstreamInstructions, visible_upstream_instructions
 from mcpgateway.services.structured_logger import get_structured_logger
 from mcpgateway.services.team_management_service import TeamManagementService
 from mcpgateway.utils.admin_check import a2a_tool_references_agent, agent_visible_to, is_admin_bypass_granted
@@ -2267,10 +2269,6 @@ class ServerService(BaseService):
     def _instructions_visible(db: Session, visibility: str, team_id: Optional[str], owner_email: Optional[str], user_email: Optional[str], token_teams: Optional[Sequence[str]]) -> bool:
         """Apply the Layer-1 visibility rule of ``_check_server_access`` to a server or gateway row.
 
-        Admin bypass comes from ``is_admin_bypass_granted()``. A caller with
-        ``token_teams=None`` who is not an admin gets no team access, because the
-        resolver does not look up team membership.
-
         Args:
             db: Database session, used to resolve admin status.
             visibility: Row visibility (``public``, ``team`` or ``private``).
@@ -2280,19 +2278,9 @@ class ServerService(BaseService):
             token_teams: ``None`` is admin bypass, ``[]`` is public-only, a list is team-scoped.
 
         Returns:
-            bool: True when the caller can see the row.
+            bool: The result of ``instructions_visible()``.
         """
-        if visibility == "public":
-            return True
-        if is_admin_bypass_granted(db, user_email, list(token_teams) if token_teams is not None else None):
-            if visibility == "private":
-                return bool(user_email) and owner_email == user_email
-            return True
-        if not user_email or not token_teams:
-            return False
-        if visibility == "private":
-            return owner_email == user_email
-        return bool(team_id) and team_id in token_teams
+        return instructions_visible(db, visibility, team_id, owner_email, user_email, token_teams)
 
     @staticmethod
     def _resolve_instructions_sync(server_id: str, user_email: Optional[str] = None, token_teams: Optional[Sequence[str]] = ()) -> Optional[str]:
@@ -2303,7 +2291,14 @@ class ServerService(BaseService):
         resource and prompt has the same non-null ``gateway_id`` and the server has
         no A2A agent. Such a server sends the text of that upstream server, or the
         default text when the upstream has no text. Every other server sends the
-        default text.
+        default text. The single-upstream text keeps the description length limit.
+
+        With ``instructions_pointers`` set to ``summary`` or ``full``, the text starts
+        with pointers to the ``instructions://`` resources of the server, when the
+        caller can see at least one upstream with text. The operator text or the
+        default text follows the pointers. A single-upstream server then sends no
+        upstream text, because the client reads it at ``instructions://<slug>``.
+        An empty override sends nothing in every mode, also no pointers.
 
         A server that the caller cannot see returns the default text instead of
         leaking operator or upstream text (CWE-639 / CWE-200). The upstream text
@@ -2323,51 +2318,92 @@ class ServerService(BaseService):
         """
         db: Session = SessionLocal()
         try:
-            row = db.execute(select(DbServer.visibility, DbServer.team_id, DbServer.owner_email).where(DbServer.id == server_id)).one_or_none()
-            if row is None or not ServerService._instructions_visible(db, row.visibility, row.team_id, row.owner_email, user_email, token_teams):
-                logger.debug("Server %s not visible to caller; sending default instructions", server_id)
-                return DEFAULT_SERVER_INSTRUCTIONS
-
-            override = db.execute(select(DbServer.instructions).where(DbServer.id == server_id)).scalar_one_or_none()
-            if override is not None:
-                # Empty string override: suppress instructions entirely.
-                winning_rule = "override"
-                result = override or None
-                logger.debug("Instructions for server %s: rule=%s", server_id, winning_rule)
-                return result
-            gateway_ids = (
-                db.execute(
-                    union(
-                        select(DbTool.gateway_id).join(server_tool_association, server_tool_association.c.tool_id == DbTool.id).where(server_tool_association.c.server_id == server_id),
-                        select(DbResource.gateway_id)
-                        .join(server_resource_association, server_resource_association.c.resource_id == DbResource.id)
-                        .where(server_resource_association.c.server_id == server_id),
-                        select(DbPrompt.gateway_id).join(server_prompt_association, server_prompt_association.c.prompt_id == DbPrompt.id).where(server_prompt_association.c.server_id == server_id),
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if len(gateway_ids) != 1 or gateway_ids[0] is None:
-                logger.debug("Instructions for server %s: rule=default (multi-upstream or no items)", server_id)
-                return DEFAULT_SERVER_INSTRUCTIONS
-            has_a2a_agent = db.execute(select(server_a2a_association.c.a2a_agent_id).where(server_a2a_association.c.server_id == server_id).limit(1)).first() is not None
-            if has_a2a_agent:
-                logger.debug("Instructions for server %s: rule=default (a2a agent present)", server_id)
-                return DEFAULT_SERVER_INSTRUCTIONS
-            gateway_row = db.execute(select(DbGateway.visibility, DbGateway.team_id, DbGateway.owner_email, DbGateway.upstream_instructions).where(DbGateway.id == gateway_ids[0])).one_or_none()
-            if gateway_row is not None and not ServerService._instructions_visible(db, gateway_row.visibility, gateway_row.team_id, gateway_row.owner_email, user_email, token_teams):
-                logger.debug("Instructions for server %s: rule=default (upstream gateway not visible to caller)", server_id)
-                return DEFAULT_SERVER_INSTRUCTIONS
-            upstream_instructions = gateway_row.upstream_instructions if gateway_row is not None else None
-            if upstream_instructions:
-                logger.debug("Instructions for server %s: rule=upstream", server_id)
-                return upstream_instructions
-            # Single upstream with no text: return the default so clients keep the hint.
-            logger.debug("Instructions for server %s: rule=default (upstream has no text)", server_id)
-            return DEFAULT_SERVER_INSTRUCTIONS
+            return ServerService.resolve_instructions_in_session(db, server_id, user_email, token_teams)
         finally:
             db.close()
+
+    @staticmethod
+    def resolve_instructions_in_session(
+        db: Session,
+        server_id: str,
+        user_email: Optional[str] = None,
+        token_teams: Optional[Sequence[str]] = (),
+        entries: Optional[Sequence[UpstreamInstructions]] = None,
+    ) -> Optional[str]:
+        """Choose the ``instructions`` text for a virtual server in an open database session.
+
+        The rules are the rules of ``_resolve_instructions_sync``.
+
+        Args:
+            db: Database session.
+            server_id: Identifier of the virtual server.
+            user_email: Email of the authenticated caller.
+            token_teams: Team IDs from the caller's token. ``None`` is admin bypass.
+            entries: The result of ``visible_upstream_instructions()`` for this caller, when the caller has it. None reads it again.
+
+        Returns:
+            Optional[str]: The text to send, or None when the server sends no ``instructions``.
+        """
+        if not server_visible(db, server_id, user_email, token_teams):
+            logger.debug("Server %s not visible to caller; sending default instructions", server_id)
+            return DEFAULT_SERVER_INSTRUCTIONS
+
+        override = db.execute(select(DbServer.instructions).where(DbServer.id == server_id)).scalar_one_or_none()
+        if override == "":
+            logger.debug("Instructions for server %s: rule=override (empty, no pointers)", server_id)
+            return None
+        mode = settings.instructions_pointers
+        pointers = None
+        if mode != "none":
+            pointers = pointer_text(entries if entries is not None else visible_upstream_instructions(db, server_id, user_email, token_teams), mode)
+        if pointers is None:
+            return ServerService._base_instructions(db, server_id, override, user_email, token_teams, inline_upstream=True)
+        base = ServerService._base_instructions(db, server_id, override, user_email, token_teams, inline_upstream=False)
+        logger.debug("Instructions for server %s: pointers=%s", server_id, mode)
+        return f"{pointers}\n\n{base}" if base else pointers
+
+    @staticmethod
+    def _base_instructions(db: Session, server_id: str, override: Optional[str], user_email: Optional[str], token_teams: Optional[Sequence[str]], inline_upstream: bool) -> Optional[str]:
+        """Choose the instructions text of a visible virtual server without pointers.
+
+        Args:
+            db: Database session.
+            server_id: Identifier of the virtual server.
+            override: The operator override of the server, or None.
+            user_email: Email of the authenticated caller.
+            token_teams: Team IDs from the caller's token. ``None`` is admin bypass.
+            inline_upstream: Send the text of a single upstream server. False sends no text for such a server.
+
+        Returns:
+            Optional[str]: The text, or None when the server sends no ``instructions``.
+        """
+        if override is not None:
+            # Empty string override: suppress instructions entirely.
+            logger.debug("Instructions for server %s: rule=override", server_id)
+            return override or None
+        gateway_ids = server_gateway_ids(db, server_id)
+        if len(gateway_ids) != 1 or gateway_ids[0] is None:
+            logger.debug("Instructions for server %s: rule=default (multi-upstream or no items)", server_id)
+            return DEFAULT_SERVER_INSTRUCTIONS
+        has_a2a_agent = db.execute(select(server_a2a_association.c.a2a_agent_id).where(server_a2a_association.c.server_id == server_id).limit(1)).first() is not None
+        if has_a2a_agent:
+            logger.debug("Instructions for server %s: rule=default (a2a agent present)", server_id)
+            return DEFAULT_SERVER_INSTRUCTIONS
+        if not inline_upstream:
+            logger.debug("Instructions for server %s: rule=pointer (single upstream text is a resource)", server_id)
+            return None
+        gateway_row = db.execute(select(DbGateway.visibility, DbGateway.team_id, DbGateway.owner_email, DbGateway.upstream_instructions).where(DbGateway.id == gateway_ids[0])).one_or_none()
+        if gateway_row is not None and not instructions_visible(db, gateway_row.visibility, gateway_row.team_id, gateway_row.owner_email, user_email, token_teams):
+            logger.debug("Instructions for server %s: rule=default (upstream gateway not visible to caller)", server_id)
+            return DEFAULT_SERVER_INSTRUCTIONS
+        upstream_instructions = gateway_row.upstream_instructions if gateway_row is not None else None
+        if upstream_instructions:
+            logger.debug("Instructions for server %s: rule=upstream", server_id)
+            # Storage keeps more text than a description. The connect text keeps the description limit.
+            return upstream_instructions[: SecurityValidator.MAX_DESCRIPTION_LENGTH]
+        # Single upstream with no text: return the default so clients keep the hint.
+        logger.debug("Instructions for server %s: rule=default (upstream has no text)", server_id)
+        return DEFAULT_SERVER_INSTRUCTIONS
 
     async def resolve_instructions(self, server_id: str, user_email: Optional[str] = None, token_teams: Optional[Sequence[str]] = ()) -> Optional[str]:
         """Choose the ``instructions`` text for a virtual server.
