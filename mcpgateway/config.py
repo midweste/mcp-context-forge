@@ -2794,6 +2794,15 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Note: Previously part of federation settings, retained for gateway connectivity.
     federation_timeout: int = 120
 
+    instructions_pointers: Literal["none", "summary", "full"] = Field(
+        default="none",
+        description=(
+            "Serve the instructions of federated upstream servers as instructions://<slug> resources of a virtual server, "
+            "and put pointers to them at the start of the server's instructions text. "
+            "none serves no resources and sends no pointers, summary sends one paragraph with the URI rule, full lists each URI."
+        ),
+    )
+
     # SSO
     # For sso_issuers strip out quotes to ensure we're passing valid JSON via env
     sso_issuers: Optional[list[HttpUrl]] = Field(default=None)
