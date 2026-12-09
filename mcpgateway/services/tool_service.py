@@ -6461,8 +6461,11 @@ class ToolService(BaseService):
                             # For POST/PUT/PATCH/DELETE (JSON body, default path)
                             if _url_query_params:
                                 request_options["params"] = _url_query_params
+                            # A DELETE with no arguments left for the body sends no body: some APIs reject any content on DELETE.
+                            if method != "DELETE" or sends_body_argument or json_body:
+                                request_options["json"] = json_body
                             return await asyncio.wait_for(
-                                rest_http_client.request(method, final_url, json=json_body, **request_options),
+                                rest_http_client.request(method, final_url, **request_options),
                                 timeout=effective_timeout,
                             )
 
