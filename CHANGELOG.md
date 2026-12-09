@@ -51,6 +51,10 @@
 
 - **Upstream headers from resource and prompt pre-fetch plugins** - A `resource_pre_fetch` or `prompt_pre_fetch` plugin with the `write_headers` capability can set upstream request headers in `extensions.http.headers`. ContextForge sends these headers to the upstream MCP server for resource reads and prompt gets, and they replace stored gateway headers with the same name in any letter case. Only plugins in `sequential` or `transform` mode can set headers. If the last plugin that changes the extensions does not have `write_headers`, or a later plugin removes the headers, the read or get stops and the client receives a generic plugin error. The gateway log names the plugin and the reason. Headers apply when ContextForge opens a new upstream session, as for tool calls.
 
+### Fixed
+
+- **REST tools send no body on a DELETE without body arguments** ([#7873](https://github.com/IBM/mcp-context-forge/issues/7873)) - A `DELETE` REST tool whose arguments all go to the URL path sent an empty JSON body (`{}`) with `Content-Type: application/json`. Some APIs reject any content on `DELETE`. The Proxmox VE API answers `501 Unexpected content for method 'DELETE'`. The gateway now sends no body in that case. A `DELETE` with arguments left for the body still sends them as JSON. `POST`, `PUT` and `PATCH` do not change.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
