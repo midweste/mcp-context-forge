@@ -1900,14 +1900,14 @@ class ToolCreate(_SigV4ConfigValidatorMixin, BaseModel):
             self: The validated model instance.
 
         Raises:
-            ValueError: If body_argument is set for GET, is not an input_schema property, is also a header_mapping source, or is combined with query_mapping.
+            ValueError: If body_argument is set for GET, is not an input_schema property, or is also a query_mapping or header_mapping source.
         """
         if self.body_argument is None:
             return self
         if self.request_type == "GET":
             raise ValueError("body_argument is not allowed for GET tools")
-        if self.query_mapping:
-            raise ValueError("body_argument cannot be combined with query_mapping")
+        if self.body_argument in (self.query_mapping or {}):
+            raise ValueError(f"body_argument '{self.body_argument}' is also a query_mapping source")
         if self.body_argument in (self.header_mapping or {}):
             raise ValueError(f"body_argument '{self.body_argument}' is also a header_mapping source")
         if self.body_argument not in ((self.input_schema or {}).get("properties") or {}):

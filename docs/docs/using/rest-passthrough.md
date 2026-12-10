@@ -156,9 +156,9 @@ POST https://api.example.com/lists/L1/items
 Rules:
 
 - `body_argument` must be a property of `input_schema`.
-- Path arguments fill the URL, and `header_mapping` arguments go to headers. Any other argument fails the call before the upstream request.
+- Path arguments fill the URL, `query_mapping` arguments go to the query string, and `header_mapping` arguments go to headers. Any other argument fails the call before the upstream request.
 - The body is JSON. Tools with a form-urlencoded or multipart `Content-Type` cannot use `body_argument`.
-- `GET` tools and tools with `query_mapping` cannot use `body_argument`.
+- `GET` tools cannot use `body_argument`. The `body_argument` property cannot also be a `query_mapping` or `header_mapping` source.
 - `PUT /tools/{id}` does not change `body_argument`. Delete and register the tool again to change it.
 
 Schema generation from an OpenAPI spec (`POST /tools/generate-schemas-from-openapi` and the Admin UI endpoint) applies this automatically. When an operation's JSON request body is not an object, the generated `input_schema` holds the body in a required `body` property, and the response returns `"body_argument": "body"`. Pass both values when you register the tool.
