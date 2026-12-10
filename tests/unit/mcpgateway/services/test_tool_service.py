@@ -7096,6 +7096,24 @@ class TestToolService:
         )
 
     @pytest.mark.asyncio
+    async def test_invoke_tool_rest_body_argument_with_query_mapping(self, tool_service, mock_tool, mock_global_config_obj, test_db):
+        """A query-mapped argument goes to the query string, and the body argument stays the whole body."""
+        self._set_body_argument_tool(mock_tool, header_mapping={"trace": "X-Trace"})
+        mock_tool.request_type = "PUT"
+        mock_tool.query_mapping = {"bulk": "bulk_update"}
+        setup_db_execute_mock(test_db, mock_tool, mock_global_config_obj)
+
+        await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": [{"id": 1}], "bulk": True, "trace": "t-1"})
+
+        tool_service._http_client.request.assert_called_once_with(
+            "PUT",
+            "http://example.com/lists/L1/items",
+            json=[{"id": 1}],
+            params={"bulk_update": True},
+            headers={"Content-Type": "application/json", "X-Trace": "t-1"},
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("arguments", "message"),
         [
@@ -7778,8 +7796,15 @@ class TestSchemaBodyArgumentValidation:
         with pytest.raises(Exception, match="body_argument 'items' is not a property of input_schema"):
             self._rest_tool(input_schema={"type": "object", "properties": {"other": {"type": "string"}}})
 
-    def test_body_argument_rejected_with_query_mapping(self):
-        with pytest.raises(Exception, match="body_argument cannot be combined with query_mapping"):
+    def test_body_argument_with_query_mapping_accepted(self):
+        tool = self._rest_tool(
+            input_schema={"type": "object", "properties": {"items": {"type": "array"}, "bulk": {"type": "boolean"}}},
+            query_mapping={"bulk": "bulk_update"},
+        )
+        assert tool.query_mapping == {"bulk": "bulk_update"}
+
+    def test_body_argument_rejected_as_query_mapping_source(self):
+        with pytest.raises(Exception, match="body_argument 'items' is also a query_mapping source"):
             self._rest_tool(query_mapping={"items": "items"})
 
     def test_body_argument_rejected_as_header_mapping_source(self):
