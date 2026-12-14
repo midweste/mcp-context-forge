@@ -95,6 +95,10 @@
 
 - **REST tools send no body on a DELETE without body arguments** ([#7873](https://github.com/IBM/mcp-context-forge/issues/7873)) - A `DELETE` REST tool whose arguments all go to the URL path sent an empty JSON body (`{}`) with `Content-Type: application/json`. Some APIs reject any content on `DELETE`. The Proxmox VE API answers `501 Unexpected content for method 'DELETE'`. The gateway now sends no body and no `Content-Type` in that case. A `DELETE` with arguments left for the body still sends them as JSON. `POST`, `PUT` and `PATCH` do not change.
 
+### Fixed
+
+- **REST tools lost binary response bodies** ([#7938](https://github.com/IBM/mcp-context-forge/issues/7938)) - A REST tool turned a binary body (image, audio, PDF) into lossy text. Now a body with a known binary `Content-Type` (`image/*`, `audio/*`, `video/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`) passes through as an embedded resource with a base64 `blob` and that MIME type. Any other type, or no type, keeps the text path. A tool with a response filter returns an error for a binary body.
+
 ## [1.1.3] - A2A Agent Card Refresh, RBAC Hardening, and Gateway Ownership Controls
 
 ### Overview
