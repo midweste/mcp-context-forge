@@ -1236,7 +1236,7 @@ def _validate_stored_body_argument(tool: DbTool) -> None:
 
     Raises:
         PublicValidationError: If body_argument is set and the tool is GET, has no input_schema
-            property of that name, has a query_mapping, maps the same argument to a header, or
+            property of that name, maps the same argument to the query string or a header, or
             sends a form body. Stored header values are decrypted before the Content-Type check.
 
     Examples:
@@ -1245,17 +1245,19 @@ def _validate_stored_body_argument(tool: DbTool) -> None:
         >>> _validate_stored_body_argument(row)
         >>> row.query_mapping = {"q": "q"}
         >>> _validate_stored_body_argument(row)
+        >>> row.query_mapping = {"items": "items"}
+        >>> _validate_stored_body_argument(row)
         Traceback (most recent call last):
         ...
-        mcpgateway.utils.error_formatter.PublicValidationError: body_argument cannot be combined with query_mapping
+        mcpgateway.utils.error_formatter.PublicValidationError: body_argument 'items' is also a query_mapping source
     """
     body_argument = tool.body_argument
     if not isinstance(body_argument, str):
         return
     if tool.request_type == "GET" or body_argument not in ((tool.input_schema or {}).get("properties") or {}):
         raise PublicValidationError(f"body_argument '{body_argument}' requires a non-GET request type and an input_schema property of that name")
-    if tool.query_mapping:
-        raise PublicValidationError("body_argument cannot be combined with query_mapping")
+    if body_argument in (tool.query_mapping or {}):
+        raise PublicValidationError(f"body_argument '{body_argument}' is also a query_mapping source")
     if body_argument in (tool.header_mapping or {}):
         raise PublicValidationError(f"body_argument '{body_argument}' is also a header_mapping source")
     stored_headers = _decrypt_tool_headers_for_runtime(tool.headers)
