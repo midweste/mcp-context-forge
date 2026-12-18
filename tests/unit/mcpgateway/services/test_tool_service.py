@@ -2367,6 +2367,18 @@ class TestToolService:
         return mock_tool
 
     @pytest.mark.asyncio
+    async def test_update_tool_keeps_body_argument_with_query_mapping_of_other_argument(self, tool_service, mock_tool, test_db):
+        """An update of a tool with body_argument and a query_mapping of another argument succeeds."""
+        tool = self._unbound_body_argument_tool(mock_tool, test_db)
+        tool.body_argument = "items"
+        tool.query_mapping = {"bulk_update": "bulk_update"}
+
+        await tool_service.update_tool(test_db, "1", ToolUpdate(description="other text"))
+
+        assert tool.body_argument == "items"
+        test_db.commit.assert_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("stored,update,expected", [(None, {"body_argument": "items"}, "items"), ("items", {"body_argument": None}, None), ("items", {"description": "other text"}, "items")])
     async def test_update_tool_stores_body_argument(self, tool_service, mock_tool, test_db, stored, update, expected):
         """An update stores a sent body_argument, clears it on an explicit null, and keeps it when omitted."""
@@ -2381,7 +2393,7 @@ class TestToolService:
     @pytest.mark.parametrize(
         "stored,update,message",
         [
-            ({"query_mapping": {"q": "q"}}, {"body_argument": "items"}, "cannot be combined with query_mapping"),
+            ({"query_mapping": {"items": "items"}}, {"body_argument": "items"}, "'items' is also a query_mapping source"),
             ({"header_mapping": {"items": "X-Items"}}, {"body_argument": "items"}, "'items' is also a header_mapping source"),
             ({}, {"body_argument": "missing"}, "body_argument 'missing' requires a non-GET request type"),
             ({"body_argument": "items"}, {"headers": {"Content-Type": "application/x-www-form-urlencoded"}}, "requires a JSON body, not application/x-www-form-urlencoded"),
