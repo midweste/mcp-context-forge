@@ -319,7 +319,7 @@ async def test_non_retryable_status_code_logging():
     with patch("mcpgateway.utils.retry_manager.logger") as mock_logger:
         # Test with a non-retryable status code
         response_400 = SimpleNamespace(status_code=400)
-        result = client._should_retry(Exception(), response_400)
+        result = client._should_retry(Exception(), response_400, "GET")
 
         assert result is False
         mock_logger.info.assert_called_once_with("Response 400: Not retrying.")
@@ -714,3 +714,160 @@ async def test_stream_429_no_retry_after_header(monkeypatch):
     async with client.stream("GET", "http://no-retry-after.com") as resp:
         assert resp.status_code == 200
         assert resp.is_success
+
+
+WRITE_METHODS = ["POST", "PUT", "PATCH", "DELETE"]
+READ_METHODS = ["GET", "HEAD", "OPTIONS"]
+DELIVERED_ERRORS = [httpx.ReadTimeout, httpx.ReadError, httpx.WriteTimeout, httpx.WriteError]
+NOT_DELIVERED_ERRORS = [httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout]
+
+
+def _fast_client():
+    return ResilientHttpClient(max_retries=3, base_backoff=0.1, max_delay=1, jitter_max=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", WRITE_METHODS)
+@pytest.mark.parametrize("error", DELIVERED_ERRORS)
+async def test_write_is_not_resent_after_error_that_may_follow_delivery(method, error):
+    client = _fast_client()
+    mock = AsyncMock(side_effect=error("failed"))
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(error):
+            await client.request(method, "http://write.com")
+    assert mock.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", WRITE_METHODS)
+@pytest.mark.parametrize("error", NOT_DELIVERED_ERRORS)
+async def test_write_is_resent_after_error_before_delivery(method, error):
+    client = _fast_client()
+    mock = AsyncMock(side_effect=error("failed"))
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(error):
+            await client.request(method, "http://write.com")
+    assert mock.call_count == client.max_retries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", WRITE_METHODS)
+async def test_write_succeeds_after_connect_error(method):
+    client = _fast_client()
+    mock = AsyncMock(side_effect=[httpx.ConnectError("refused"), httpx.Response(200)])
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()):
+        resp = await client.request(method, "http://write.com")
+    assert resp.status_code == 200
+    assert mock.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", WRITE_METHODS)
+@pytest.mark.parametrize("status_code", sorted(RETRYABLE_STATUS_CODES))
+async def test_write_is_not_resent_after_any_status_code(method, status_code):
+    client = _fast_client()
+    mock = AsyncMock(return_value=httpx.Response(status_code, headers={"Retry-After": "2"}))
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        resp = await client.request(method, "http://write.com")
+    assert resp.status_code == status_code
+    assert mock.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", READ_METHODS)
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ReadError, httpx.ConnectTimeout, httpx.ConnectError])
+async def test_read_is_resent_after_network_error(method, error):
+    client = _fast_client()
+    mock = AsyncMock(side_effect=error("failed"))
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(error):
+            await client.request(method, "http://read.com")
+    assert mock.call_count == client.max_retries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "Post"])
+async def test_method_case_does_not_bypass_write_rule(method):
+    client = _fast_client()
+    mock = AsyncMock(side_effect=httpx.ReadTimeout("slow"))
+    with patch.object(client.client, "request", new=mock), patch("asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(httpx.ReadTimeout):
+            await client.request(method, "http://write.com")
+    assert mock.call_count == 1
+
+
+def _stream_client_with(monkeypatch, behavior):
+    client = _fast_client()
+    calls = []
+
+    def mock_stream(*args, **kwargs):
+        calls.append(args)
+        return behavior()
+
+    async def no_sleep(*args):
+        return None
+
+    monkeypatch.setattr(client.client, "stream", mock_stream)
+    monkeypatch.setattr(client, "_sleep_with_jitter", no_sleep)
+    return client, calls
+
+
+def _response_stream(status_code, headers=None):
+    class StreamContext:
+        async def __aenter__(self):
+            return SimpleNamespace(status_code=status_code, is_success=200 <= status_code < 300, headers=headers or {})
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    return StreamContext()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", DELIVERED_ERRORS)
+async def test_stream_write_is_not_resent_after_error_that_may_follow_delivery(monkeypatch, error):
+    def fail():
+        raise error("failed")
+
+    client, calls = _stream_client_with(monkeypatch, fail)
+    with pytest.raises(error):
+        async with client.stream("POST", "http://write.com"):
+            pass
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", NOT_DELIVERED_ERRORS)
+async def test_stream_write_is_resent_after_error_before_delivery(monkeypatch, error):
+    def fail():
+        raise error("failed")
+
+    client, calls = _stream_client_with(monkeypatch, fail)
+    with pytest.raises(RuntimeError):
+        async with client.stream("POST", "http://write.com"):
+            pass
+    assert len(calls) == client.max_retries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", sorted(RETRYABLE_STATUS_CODES))
+async def test_stream_write_is_not_resent_after_any_status_code(monkeypatch, status_code):
+    client, calls = _stream_client_with(monkeypatch, lambda: _response_stream(status_code, {"Retry-After": "2"}))
+    with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        async with client.stream("POST", "http://write.com") as resp:
+            assert resp.status_code == status_code
+    assert len(calls) == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_read_is_resent_after_read_timeout(monkeypatch):
+    def fail():
+        raise httpx.ReadTimeout("slow")
+
+    client, calls = _stream_client_with(monkeypatch, fail)
+    with pytest.raises(RuntimeError):
+        async with client.stream("GET", "http://read.com"):
+            pass
+    assert len(calls) == client.max_retries

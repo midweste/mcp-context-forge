@@ -40,6 +40,11 @@ Retryable Network Errors:
 - Read timeouts
 - Network errors
 
+Requests with a method other than GET, HEAD, or OPTIONS can change data on the server.
+The client resends them only after a connection timeout, a connection error or a
+pool timeout, because the server never received the request. It never resends them after a read
+timeout, another network error, or any HTTP status code.
+
 Dependencies:
 - Standard Library: asyncio, logging, random
 - Third-party: httpx
@@ -86,20 +91,20 @@ Example Usage:
 
         >>> # Test that retryable errors are identified correctly
         >>> client = ResilientHttpClient()
-        >>> client._should_retry(httpx.NetworkError("Network error"), None)
+        >>> client._should_retry(httpx.NetworkError("Network error"), None, "GET")
         True
         >>>
         >>> # Test non-retryable status codes
         >>> from unittest.mock import Mock
         >>> response_404 = Mock()
         >>> response_404.status_code = 404
-        >>> client._should_retry(Exception(), response_404)
+        >>> client._should_retry(Exception(), response_404, "GET")
         False
         >>>
         >>> # Test retryable status codes
         >>> response_503 = Mock()
         >>> response_503.status_code = 503
-        >>> client._should_retry(Exception(), response_503)
+        >>> client._should_retry(Exception(), response_503, "GET")
         True
 
     Testing HTTP methods:
@@ -178,6 +183,29 @@ NON_RETRYABLE_STATUS_CODES = {
     405,  # Method Not Allowed
     406,  # Not Acceptable
 }
+
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Errors raised before the server receives the request. Any other error can follow a delivered request.
+NOT_DELIVERED_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
+
+
+def _is_idempotent(method: str) -> bool:
+    """Tell whether a request method leaves server data unchanged when the client sends it again.
+
+    Args:
+        method: HTTP method of the request
+
+    Returns:
+        True for GET, HEAD and OPTIONS, in any letter case
+
+    Examples:
+        >>> _is_idempotent("get")
+        True
+        >>> _is_idempotent("POST")
+        False
+    """
+    return method.upper() in IDEMPOTENT_METHODS
 
 
 class ResilientHttpClient:
@@ -316,15 +344,18 @@ class ResilientHttpClient:
         delay = min(delay, self.max_delay)
         await asyncio.sleep(delay)
 
-    def _should_retry(self, exc: Exception, response: Optional[httpx.Response]) -> bool:
+    def _should_retry(self, exc: Exception, response: Optional[httpx.Response], method: str) -> bool:
         """Determine whether a request should be retried.
 
         Evaluates the exception and response to decide if the request should
-        be retried based on error type and HTTP status code.
+        be retried based on error type and HTTP status code. A method other than
+        GET, HEAD, or OPTIONS is retried only after an error that proves the
+        server never received the request.
 
         Args:
             exc: Exception raised during the request
             response: HTTP response object if available
+            method: HTTP method of the request
 
         Returns:
             True if the request should be retried, False otherwise
@@ -332,42 +363,56 @@ class ResilientHttpClient:
         Examples:
             >>> client = ResilientHttpClient()
             >>> # Test network errors (should retry)
-            >>> client._should_retry(httpx.ConnectTimeout("Connection timeout"), None)
+            >>> client._should_retry(httpx.ConnectTimeout("Connection timeout"), None, "GET")
             True
-            >>> client._should_retry(httpx.ReadTimeout("Read timeout"), None)
+            >>> client._should_retry(httpx.ReadTimeout("Read timeout"), None, "GET")
             True
-            >>> client._should_retry(httpx.NetworkError("Network error"), None)
+            >>> client._should_retry(httpx.NetworkError("Network error"), None, "GET")
             True
 
             >>> # Test non-retryable status codes
             >>> from unittest.mock import Mock
             >>> response_400 = Mock()
             >>> response_400.status_code = 400
-            >>> client._should_retry(Exception(), response_400)
+            >>> client._should_retry(Exception(), response_400, "GET")
             False
 
             >>> response_401 = Mock()
             >>> response_401.status_code = 401
-            >>> client._should_retry(Exception(), response_401)
+            >>> client._should_retry(Exception(), response_401, "GET")
             False
 
             >>> # Test retryable status codes
             >>> response_429 = Mock()
             >>> response_429.status_code = 429
-            >>> client._should_retry(Exception(), response_429)
+            >>> client._should_retry(Exception(), response_429, "GET")
             True
 
             >>> response_503 = Mock()
             >>> response_503.status_code = 503
-            >>> client._should_retry(Exception(), response_503)
+            >>> client._should_retry(Exception(), response_503, "GET")
             True
 
             >>> # Test unknown status codes (should not retry)
             >>> response_418 = Mock()
             >>> response_418.status_code = 418
-            >>> client._should_retry(Exception(), response_418)
+            >>> client._should_retry(Exception(), response_418, "GET")
+            False
+
+            >>> # A write is retried only when the request never reached the server
+            >>> client._should_retry(httpx.ConnectTimeout("Connection timeout"), None, "POST")
+            True
+            >>> client._should_retry(httpx.ConnectError("Connection refused"), None, "POST")
+            True
+            >>> client._should_retry(httpx.PoolTimeout("Pool timeout"), None, "POST")
+            True
+            >>> client._should_retry(httpx.ReadTimeout("Read timeout"), None, "POST")
+            False
+            >>> client._should_retry(Exception(), response_503, "POST")
             False
         """
+        if not _is_idempotent(method):
+            return isinstance(exc, NOT_DELIVERED_ERRORS)
         if isinstance(exc, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.NetworkError)):
             return True
         if response:
@@ -432,7 +477,7 @@ class ResilientHttpClient:
                     return response
 
                 # Handle 429 - Retry-After header
-                if response.status_code == 429:
+                if response.status_code == 429 and _is_idempotent(method):
                     retry_after = response.headers.get("Retry-After")
                     if retry_after:
                         retry_after_sec = float(retry_after)
@@ -441,11 +486,11 @@ class ResilientHttpClient:
                         attempt += 1
                         continue
 
-                if not self._should_retry(Exception(), response):
+                if not self._should_retry(Exception(), response, method):
                     return response
 
             except Exception as exc:
-                if not self._should_retry(exc, None):
+                if not self._should_retry(exc, None, method):
                     raise
                 last_exc = exc
                 logger.warning(f"Retrying due to error: {exc}")
@@ -578,7 +623,7 @@ class ResilientHttpClient:
                 stream_cm = self.client.stream(method, url, **kwargs)
                 async with stream_cm as resp:
                     if not (200 <= resp.status_code < 300 or resp.is_success):
-                        if resp.status_code == 429:
+                        if resp.status_code == 429 and _is_idempotent(method):
                             ra = resp.headers.get("Retry-After")
                             if ra:
                                 try:
@@ -590,7 +635,7 @@ class ResilientHttpClient:
                                     await asyncio.sleep(wait)
                                     attempt += 1
                                     continue
-                        if not self._should_retry(None, resp):
+                        if not self._should_retry(None, resp, method):
                             # give caller the error response once and return
                             yield resp
                             return
@@ -601,7 +646,7 @@ class ResilientHttpClient:
                         return
             except Exception as exc:
                 last_exc = exc
-                if not self._should_retry(exc, None):
+                if not self._should_retry(exc, None, method):
                     raise
                 logging.warning("Error opening stream (will retry): %s", exc)
 

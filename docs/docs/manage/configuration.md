@@ -1577,6 +1577,8 @@ The plugin framework has its own configuration via `pydantic-settings` with the 
 | `RETRY_MAX_DELAY`             | Maximum delay between retries (seconds)          | `60`                  | int > 0 |
 | `RETRY_JITTER_MAX`            | Maximum jitter fraction of base delay            | `0.5`                 | float 0-1 |
 
+The gateway sends a request with a method other than GET, HEAD or OPTIONS again only after a connection error, a connection timeout or a pool timeout. It never sends such a request again after a read timeout or an HTTP error status.
+
 ### CPU Spin Loop Mitigation
 
 These settings detect and close dead SSE connections before they can trigger CPU
