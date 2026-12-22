@@ -7160,6 +7160,7 @@ class TestToolService:
             json={"name": "n", "qty": 2},
             headers={"Content-Type": "application/json", "X-Tenant": "t1"},
             params={"static": "1", "dryRun": True},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7192,6 +7193,7 @@ class TestToolService:
             "http://example.com/search",
             params={"q": "beds", "existing": "1"},
             headers={"Content-Type": "application/json", "X-Tenant": "t1"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7266,6 +7268,7 @@ class TestToolService:
             "http://example.com/lists/L1/items",
             json=body,
             headers={"Content-Type": "application/json"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7282,6 +7285,7 @@ class TestToolService:
             json=[1, 2],
             params={"mode": "append"},
             headers={"Content-Type": "application/json", "X-Trace": "t-1"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7300,6 +7304,7 @@ class TestToolService:
             json=[{"id": 1}],
             params={"bulk_update": True},
             headers={"Content-Type": "application/json", "X-Trace": "t-1"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7346,7 +7351,7 @@ class TestToolService:
 
         await self._invoke_body_argument_tool(tool_service, test_db, {"list_id": "L1", "items": "a", "limit": 5})
 
-        tool_service._http_client.get.assert_called_once_with("http://example.com/lists/L1/items", params={"items": "a", "limit": 5}, headers={"Content-Type": "application/json"})
+        tool_service._http_client.get.assert_called_once_with("http://example.com/lists/L1/items", params={"items": "a", "limit": 5}, headers={"Content-Type": "application/json"}, timeout=ANY)
         tool_service._http_client.request.assert_not_called()
 
 
@@ -8433,7 +8438,7 @@ class TestRestToolQueryParamHandling:
             await tool_service.invoke_tool(test_db, "test_tool", {"vmid": 200, "snapname": "s1"}, request_headers=None)
 
             call_args = tool_service._http_client.request.call_args
-            sent = httpx.Request(*call_args[0], **call_args[1])
+            sent = httpx.Request(*call_args[0], **{k: v for k, v in call_args[1].items() if k != "timeout"})
             assert (sent.method, str(sent.url)) == ("DELETE", "https://api.example.com/vms/200/snapshot/s1")
             assert sent.content == b""
             assert "content-type" not in sent.headers
@@ -8465,7 +8470,7 @@ class TestRestToolQueryParamHandling:
             await tool_service.invoke_tool(test_db, "test_tool", {"item_id": "i1", "reason": "dup"}, request_headers=None)
 
             call_args = tool_service._http_client.request.call_args
-            sent = httpx.Request(*call_args[0], **call_args[1])
+            sent = httpx.Request(*call_args[0], **{k: v for k, v in call_args[1].items() if k != "timeout"})
             assert (sent.method, str(sent.url)) == ("DELETE", "https://api.example.com/items/i1")
             assert json.loads(sent.content) == {"reason": "dup"}
             assert sent.headers["content-type"] == "application/json"
