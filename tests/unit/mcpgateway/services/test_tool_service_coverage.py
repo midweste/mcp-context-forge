@@ -6435,6 +6435,54 @@ class TestInvokeToolRestTimeout:
                 await tool_service.invoke_tool(db, "test_tool", {})
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_type", "content_type", "client_method"),
+        [
+            ("GET", None, "get"),
+            ("POST", None, "request"),
+            ("POST", "application/x-www-form-urlencoded", "request"),
+            ("POST", "multipart/form-data", "request"),
+        ],
+    )
+    async def test_rest_call_waits_as_long_as_tool_timeout(self, tool_service, request_type, content_type, client_method):
+        """The REST call reads for the tool timeout and takes connect, write and pool from the HTTPX_* settings."""
+        tp = _make_tool_payload(integration_type="REST", request_type=request_type, timeout_ms=300000)
+        tp["headers"] = {"Content-Type": content_type} if content_type else {}
+        db = MagicMock()
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json = MagicMock(return_value={"ok": True})
+        mock_response.raise_for_status = MagicMock()
+
+        with (
+            _setup_cache_for_invoke(tp),
+            patch.object(tool_service, "_check_tool_access", AsyncMock(return_value=True)),
+            patch("mcpgateway.services.tool_service.global_config_cache") as mock_gcc,
+            patch("mcpgateway.services.tool_service.current_trace_id") as mock_trace,
+            patch("mcpgateway.services.tool_service.create_span") as mock_span_ctx,
+            patch("mcpgateway.services.metrics_buffer_service.get_metrics_buffer_service") as mock_mbuf,
+            patch("mcpgateway.services.tool_service.compute_passthrough_headers_cached", return_value={}),
+        ):
+            mock_gcc.get_passthrough_headers = MagicMock(return_value=[])
+            mock_trace.get = MagicMock(return_value=None)
+            mock_span_ctx.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_span_ctx.return_value.__exit__ = MagicMock(return_value=False)
+            mock_mbuf.return_value = MagicMock()
+
+            tool_service._http_client = AsyncMock()
+            send = AsyncMock(return_value=mock_response)
+            setattr(tool_service._http_client, client_method, send)
+
+            await tool_service.invoke_tool(db, "test_tool", {})
+
+        timeout = send.await_args.kwargs["timeout"]
+        assert timeout.read == 300.0
+        assert timeout.connect == settings.httpx_connect_timeout
+        assert timeout.connect < timeout.read
+        assert timeout.write == settings.httpx_write_timeout
+        assert timeout.pool == settings.httpx_pool_timeout
+
+    @pytest.mark.asyncio
     async def test_rest_timeout_triggers_cb_and_post_hook_and_metrics_counter_failure(self, tool_service):
         """REST tool timeout should trigger cb timeout state and post-invoke hook; metrics counter failures are swallowed."""
         # Third-Party

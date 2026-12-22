@@ -99,7 +99,7 @@ from mcpgateway.services.content_security import ContentSecurityService
 from mcpgateway.services.dataplane_publisher.dataplane_publisher import notify_dataplane
 from mcpgateway.services.encryption_service import protect_sigv4_config_sync
 from mcpgateway.services.event_service import EventService
-from mcpgateway.services.http_client_service import get_isolated_http_client
+from mcpgateway.services.http_client_service import get_http_timeout, get_isolated_http_client
 from mcpgateway.services.import_effects import after_import_commit, after_import_commit_sync
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.mcp_apps import is_app_visible_tool, is_model_visible_tool, mcp_apps_enabled, optional_extension_metadata, validate_extension_metadata
@@ -6803,9 +6803,11 @@ class ToolService(BaseService):
                     with create_child_span("tool.gateway_call", {"tool.name": name, "tool.id": tool_id, "tool.integration_type": "REST"}):
                         rest_start_time = time.time()
 
+                        rest_timeout = get_http_timeout(read_timeout=effective_timeout)
+
                         async def _send(call_headers: dict) -> Any:
                             """Issue the REST upstream call with the given headers (B2 retry hook)."""
-                            request_options = {"headers": call_headers}
+                            request_options = {"headers": call_headers, "timeout": rest_timeout}
                             if rest_request_extensions:
                                 request_options["extensions"] = rest_request_extensions
                             if method == "GET":
@@ -6830,7 +6832,7 @@ class ToolService(BaseService):
                                 # Strip Content-Type so httpx can set it with the correct boundary parameter.
                                 # URL query params forwarded via params= (same asymmetry as form-urlencoded above).
                                 headers_mp = {k: v for k, v in call_headers.items() if k.lower() != "content-type"}
-                                multipart_request_options = {"headers": headers_mp}
+                                multipart_request_options = {"headers": headers_mp, "timeout": rest_timeout}
                                 if rest_request_extensions:
                                     multipart_request_options["extensions"] = rest_request_extensions
                                 files_payload = {k: (None, self._form_value_to_str(v)) for k, v in payload.items()}

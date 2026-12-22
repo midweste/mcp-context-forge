@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, call, MagicMock, Mock, patch
 from urllib.parse import urlparse
 
 # Third-Party
@@ -2718,6 +2718,7 @@ class TestToolService:
                 mock_tool.url,
                 params={},  # payload is empty
                 headers=mock_tool.headers,
+                timeout=ANY,
             )
             assert result.content[0].text == '{\n  "result": "REST tool response"\n}'
             # Verify metrics were recorded via buffer service
@@ -2799,6 +2800,7 @@ class TestToolService:
                 mock_tool.url,
                 json={"param": "value"},
                 headers=mock_tool.headers,
+                timeout=ANY,
             )
 
             # Verify result
@@ -2911,6 +2913,7 @@ class TestToolService:
             json={"param": "value"},
             headers={"Content-Type": "application/json", "Host": "api.example.com:8443"},
             extensions={"sni_hostname": "api.example.com"},
+            timeout=ANY,
         )
         pinned_client.aclose.assert_awaited_once()
         tool_service._http_client.request.assert_not_called()
@@ -2954,6 +2957,7 @@ class TestToolService:
             params={"arg": "value", "from": "url"},
             headers={**mock_tool.headers, "Host": "api.example.com"},
             extensions={"sni_hostname": "api.example.com"},
+            timeout=ANY,
         )
         pinned_client.aclose.assert_awaited_once()
         tool_service._http_client.get.assert_not_called()
@@ -3018,6 +3022,7 @@ class TestToolService:
             params={},
             headers={"X-Custom": "custom-value", "Host": "upload.example.com"},
             extensions={"sni_hostname": "upload.example.com"},
+            timeout=ANY,
         )
         pinned_client.aclose.assert_awaited_once()
         tool_service._http_client.request.assert_not_called()
@@ -3365,6 +3370,7 @@ class TestToolService:
             "http://example.com/resource/123/detail/summary",
             json={"other_param": "value"},
             headers=mock_tool.headers,
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -3415,6 +3421,7 @@ class TestToolService:
             "http://example.com/api/users/456/posts?api_key=secret123&version=v2",  # Path param substituted, query params preserved
             json={"title": "New Post", "content": "Hello World"},  # Only body params
             headers=mock_tool.headers,
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -3448,6 +3455,7 @@ class TestToolService:
             "http://example.com/api/search",
             params={"q": "hello", "version": "v2", "format": "json"},
             headers=mock_tool.headers,
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -3482,6 +3490,7 @@ class TestToolService:
             "http://example.com/api/items/1?version=v2",
             json={"name": "updated"},
             headers=mock_tool.headers,
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7037,6 +7046,7 @@ class TestToolService:
                 "http://example.com/tools/test?existing=1",  # Query params preserved in URL
                 json=expected_json,
                 headers=expected_headers,
+                timeout=ANY,
             )
         else:
             tool_service._http_client.request.assert_called_once_with(
@@ -7045,6 +7055,7 @@ class TestToolService:
                 json=expected_json,
                 headers=expected_headers,
                 params=expected_params,
+                timeout=ANY,
             )
 
     @pytest.mark.asyncio
@@ -7077,6 +7088,7 @@ class TestToolService:
             "http://example.com/tools/test",
             params={"existing": "1", "q": "test"},
             headers={"Content-Type": "application/json"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -7111,6 +7123,7 @@ class TestToolService:
             json={"other": "val"},
             headers={"Content-Type": "application/json", "X-Resource-Id": "42"},
             params={"existing": "1"},
+            timeout=ANY,
         )
 
     @pytest.mark.asyncio
@@ -13181,7 +13194,7 @@ class TestToolInvocationScoping:
 
         build_payload.assert_called_once_with(exact_name_tool, selected_gateway)
         cache.get.assert_awaited_once_with("helper", server_id="server-1")
-        tool_service._http_client.get.assert_awaited_once_with("http://tool.example/invoke", params={}, headers={})
+        tool_service._http_client.get.assert_awaited_once_with("http://tool.example/invoke", params={}, headers={}, timeout=ANY)
         assert result.content[0].text == '{\n  "ok": true\n}'
 
     def _setup_db_for_header_lookup(self, test_db, gateway, tool=None):
